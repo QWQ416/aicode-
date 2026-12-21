@@ -1,0 +1,67 @@
+{
+  "type": "object",
+  "properties": {
+    "userRequest": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 6000
+    },
+    "workspacePath": {
+      "type": "string",
+      "maxLength": 4096
+    },
+    "sessionId": {
+      "type": "string",
+      "maxLength": 256
+    },
+    "turnId": {
+      "type": "string",
+      "maxLength": 256
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "build",
+        "plan",
+        "auto"
+      ]
+    },
+    "providerId": {
+      "type": "string",
+      "maxLength": 200
+    },
+    "model": {
+      "type": "string",
+      "maxLength": 300
+    },
+    "reasoningEffort": {
+      "type": "string",
+      "maxLength": 64
+    },
+    "enableTeamChat": {
+      "type": "boolean"
+    },
+    "preChat": {
+      "type": "boolean"
+    },
+    "chatMaxRounds": {
+      "type": "integer",
+      "minimum": 2,
+      "maximum": 24
+    },
+    "recentMessages": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object"
+      }
+    },
+    "workflowState": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "userRequest"
+  ],
+  "additionalProperties": false
+}

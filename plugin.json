@@ -1,0 +1,134 @@
+{
+  "$schema": "https://raw.githubusercontent.com/jieapi/AiCode/main/plugins/schema/plugin.schema.json",
+  "manifestVersion": 1,
+  "id": "local.teamwork",
+  "name": {
+    "default": "Agent Teamwork",
+    "zh-CN": "智能体团队协作"
+  },
+  "version": "1.7.4",
+  "publisher": "local",
+  "repository": "https://github.com/QWQ416/aicode-",
+  "description": {
+    "default": "An executable multi-agent workflow with in-process agent group chat, peer-to-peer Q&A messaging, default-on configurable kickoff discussions, user-selected model pools, resilient model routing, serialized versioned checkpoints, permission-checked host tools, resumable state, and streamed progress.",
+    "zh-CN": "可执行的多智能体团队工作流：支持子代理群聊讨论会（默认开启、可手动关闭）、进程内点对点互聊与消息总线、防死循环熔断、用户选择模型池、韧性模型路由、串行化版本检查点、宿主权限工具、断点续跑与实时进度。"
+  },
+  "license": "MIT",
+  "icon": "workflow",
+  "engines": {
+    "pluginApi": "^1.0.0"
+  },
+  "runtime": {
+    "type": "javascript",
+    "entry": "dist/main.js"
+  },
+  "configPage": "dist/pages/config.html",
+  "contributes": {
+    "modelAccess": {
+      "purpose": "按用户选择的模型池为协调、调研、实现、验证、审查与整合角色分配模型；工具调用继续经过 AiCode 宿主权限流程"
+    },
+    "tools": [
+      {
+        "id": "model-status",
+        "title": {
+          "default": "Model Pool Status",
+          "zh-CN": "模型池状态"
+        },
+        "description": {
+          "default": "List the configured model pool and role assignments.",
+          "zh-CN": "查看模型池配置、可用模型和最近角色分配。"
+        },
+        "inputSchema": "schemas/model-status.input.json",
+        "handler": "tools.modelStatus"
+      },
+      {
+        "id": "team-run",
+        "title": {
+          "default": "Run Agent Team",
+          "zh-CN": "运行智能体团队"
+        },
+        "description": {
+          "default": "Run the configured role-based team workflow in-process without spawning host subagents.",
+          "zh-CN": "在插件进程内运行角色化团队工作流，不创建宿主子代理。"
+        },
+        "inputSchema": "schemas/team-run.input.json",
+        "handler": "tools.teamRun"
+      },
+      {
+        "id": "team-chat",
+        "title": {
+          "default": "Agent Team Group Chat",
+          "zh-CN": "智能体团队群聊"
+        },
+        "description": {
+          "default": "Run a multi-round, circuit-breaker-protected group chat among specialist roles in-process to align plans, review designs, and reach consensus.",
+          "zh-CN": "在插件进程内拉起多角色子代理群聊讨论会（含意图协议、动态调度与防死循环熔断），用于方案对齐、交叉评审与形成共识。"
+        },
+        "inputSchema": "schemas/team-chat.input.json",
+        "handler": "tools.teamChat"
+      }
+    ],
+    "workflows": [
+      {
+        "id": "team",
+        "title": {
+          "default": "Agent Team Workflow",
+          "zh-CN": "智能体团队工作流"
+        },
+        "description": {
+          "default": "Decompose requests into dependency-aware specialist tasks, run role-based model turns with host-approved tools, stream progress, and resume from persisted workflow state.",
+          "zh-CN": "将请求拆解为有依赖的专业任务，通过宿主权限执行工具、流式展示进度，并从持久化状态续跑。"
+        },
+        "capabilities": {
+          "streaming": true,
+          "tools": true,
+          "compaction": false,
+          "titleGeneration": false,
+          "attachments": true
+        },
+        "handlers": {
+          "startTurn": "wf.startTurn",
+          "cancelTurn": "wf.cancelTurn"
+        }
+      }
+    ],
+    "skills": [
+      {
+        "id": "orchestrate",
+        "file": "skills/orchestrate/SKILL.md"
+      },
+      {
+        "id": "handoff",
+        "file": "skills/handoff/SKILL.md"
+      },
+      {
+        "id": "integration",
+        "file": "skills/integration/SKILL.md"
+      },
+      {
+        "id": "retrospective",
+        "file": "skills/retrospective/SKILL.md"
+      },
+      {
+        "id": "resume",
+        "file": "skills/resume/SKILL.md"
+      },
+      {
+        "id": "dispatch",
+        "file": "skills/dispatch/SKILL.md"
+      },
+      {
+        "id": "checkpoint",
+        "file": "skills/checkpoint/SKILL.md"
+      },
+      {
+        "id": "workflow",
+        "file": "skills/workflow/SKILL.md"
+      },
+      {
+        "id": "discuss",
+        "file": "skills/discuss/SKILL.md"
+      }
+    ]
+  }
+}

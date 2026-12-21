@@ -1,0 +1,16 @@
+{
+  "name": "local-teamwork-plugin",
+  "version": "1.7.4",
+  "private": true,
+  "description": "Executable AiCode multi-agent team workflow plugin",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "node --check src/group-chat.cjs && node --check src/core.cjs && node --check src/main.cjs && node --check src/model-pool.cjs && node --check test/group-chat.test.cjs && node --check test/runtime-ndjson.test.cjs && node --check test/workflow.test.cjs && node --check test/model-pool.test.cjs && node --check test/config-page.test.cjs && node --check build.mjs",
+    "test": "node test/group-chat.test.cjs && node test/runtime-ndjson.test.cjs && node test/workflow.test.cjs && node test/checkpoints.test.cjs && node test/model-pool.test.cjs && node test/config-page.test.cjs && node test/team-run.test.cjs"
+  },
+  "devDependencies": {
+    "@jieapi/plugin-sdk": "^0.2.0",
+    "esbuild": "^0.25.12"
+  }
+}

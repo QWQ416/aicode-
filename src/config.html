@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="/__aicode/theme.css">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --team-ink: var(--aicode-on-background, #eee);
+      --team-bg: var(--aicode-background, #101114);
+      --team-accent: #4e8277;
+      --team-accent-strong: #37675e;
+      --team-surface: color-mix(in srgb, var(--team-bg) 94%, var(--team-ink) 6%);
+      --team-surface-raised: color-mix(in srgb, var(--team-bg) 89%, var(--team-ink) 11%);
+      --team-border: color-mix(in srgb, var(--team-ink) 13%, transparent);
+      --team-muted: color-mix(in srgb, var(--team-ink) 66%, var(--team-bg));
+      --team-soft-accent: color-mix(in srgb, var(--team-accent) 17%, transparent);
+      --team-radius: 16px;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 28px 22px 40px; font: 14px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--team-bg); color: var(--team-ink); }
+    main { max-width: 1060px; margin: 0 auto; }
+    .hero { position: relative; overflow: hidden; padding: 27px 30px; border: 1px solid var(--team-border); border-radius: 22px; background: linear-gradient(125deg, var(--team-surface-raised), var(--team-surface) 68%); }
+    .hero::after { position: absolute; right: -42px; top: -76px; width: 220px; height: 220px; border: 1px solid color-mix(in srgb, var(--team-accent) 28%, transparent); border-radius: 50%; box-shadow: 0 0 0 24px color-mix(in srgb, var(--team-accent) 5%, transparent), 0 0 0 48px color-mix(in srgb, var(--team-accent) 4%, transparent); content: ""; pointer-events: none; }
+    .eyebrow { display: flex; align-items: center; gap: 8px; margin: 0 0 9px; color: var(--team-ink); font-size: 11px; font-weight: 750; letter-spacing: .13em; text-transform: uppercase; }
+    .eyebrow::before { width: 7px; height: 7px; border-radius: 50%; background: var(--team-accent); box-shadow: 0 0 0 4px var(--team-soft-accent); content: ""; }
+    h1 { margin: 0; font-size: clamp(22px, 3vw, 29px); line-height: 1.2; letter-spacing: -.035em; }
+    .intro { max-width: 770px; margin: 11px 0 0; color: var(--team-muted); line-height: 1.7; }
+    .panel { margin-top: 18px; padding: 21px 22px; border: 1px solid var(--team-border); border-radius: var(--team-radius); background: var(--team-surface); box-shadow: 0 12px 34px color-mix(in srgb, #000 8%, transparent); }
+    .toolbar { display: flex; gap: 9px; align-items: center; flex-wrap: wrap; }
+    button { min-height: 38px; border: 1px solid transparent; border-radius: 10px; padding: 8px 14px; background: var(--team-accent-strong); color: #fff; font: inherit; font-weight: 650; cursor: pointer; transition: background .16s ease, border-color .16s ease, transform .16s ease; }
+    button:hover { background: var(--team-accent); transform: translateY(-1px); }
+    button.secondary { border-color: var(--team-border); background: var(--team-surface-raised); color: var(--team-ink); }
+    button.secondary:hover { border-color: color-mix(in srgb, var(--team-accent) 45%, var(--team-border)); background: var(--team-soft-accent); }
+    button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid var(--team-ink); outline-offset: 2px; }
+    .status { min-height: 22px; margin-left: auto; padding: 5px 10px; border: 1px solid var(--team-border); border-radius: 999px; color: var(--team-muted); font-size: 12px; }
+    .section-heading { display: flex; align-items: end; justify-content: space-between; gap: 12px; margin: 25px 0 12px; }
+    h2 { margin: 0; font-size: 16px; letter-spacing: -.015em; }
+    .section-note { margin: 4px 0 0; color: var(--team-muted); font-size: 12px; }
+    .settings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 19px; }
+    .setting { display: flex; min-height: 52px; align-items: center; gap: 11px; padding: 11px 13px; border: 1px solid var(--team-border); border-radius: 11px; background: color-mix(in srgb, var(--team-surface-raised) 72%, transparent); color: var(--team-ink); }
+    .setting span { flex: 1; }
+    .settings input[type=number] { width: 76px; flex: 0 0 76px; }
+    .settings input[type=checkbox] { width: 17px; height: 17px; flex: 0 0 17px; accent-color: var(--team-accent); }
+    input[type=number], select { border: 1px solid var(--team-border); border-radius: 8px; padding: 7px 9px; background: var(--team-bg); color: var(--team-ink); font: inherit; }
+    #assignments { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 9px; }
+    .assignment { min-width: 0; padding: 11px 12px; border: 1px solid color-mix(in srgb, var(--team-accent) 22%, var(--team-border)); border-radius: 11px; background: var(--team-soft-accent); overflow-wrap: anywhere; }
+    .assignment b { display: block; margin-bottom: 3px; color: var(--team-ink); font-size: 11px; letter-spacing: .045em; }
+    .assignment span { color: var(--team-ink); font-size: 12px; }
+    .table-shell { overflow-x: auto; border: 1px solid var(--team-border); border-radius: 12px; }
+    table { width: 100%; min-width: 780px; border-collapse: collapse; background: var(--team-surface-raised); }
+    th, td { text-align: left; padding: 12px 11px; border-bottom: 1px solid var(--team-border); vertical-align: middle; }
+    th { position: sticky; top: 0; background: var(--team-surface-raised); color: var(--team-muted); font-size: 11px; font-weight: 700; letter-spacing: .045em; }
+    tbody tr:last-child td { border-bottom: 0; }
+    tbody tr:hover { background: color-mix(in srgb, var(--team-accent) 6%, transparent); }
+    td:first-child { width: 58px; text-align: center; }
+    .enabled { width: 17px; height: 17px; accent-color: var(--team-accent); }
+    .model-name { display: block; font-weight: 680; overflow-wrap: anywhere; }
+    .model-id { display: block; margin-top: 2px; color: var(--team-muted); font-size: 11px; overflow-wrap: anywhere; }
+    .capabilities { display: flex; min-width: 150px; flex-wrap: wrap; gap: 4px; }
+    .capability { padding: 2px 7px; border: 1px solid var(--team-border); border-radius: 999px; color: var(--team-muted); font-size: 10px; white-space: nowrap; }
+    .capability.primary { border-color: color-mix(in srgb, var(--team-accent) 26%, var(--team-border)); background: var(--team-soft-accent); color: var(--team-ink); }
+    .priority { width: 78px; }
+    .roles { min-width: 160px; min-height: 82px; }
+    .muted { color: var(--team-muted); }
+    @media (max-width: 680px) {
+      body { padding: 14px 12px 28px; }
+      .hero { padding: 21px 18px; }
+      .hero::after { right: -112px; }
+      .panel { padding: 16px 14px; }
+      .settings { grid-template-columns: 1fr; }
+      .status { width: 100%; margin: 2px 0 0; }
+      .table-shell { overflow: visible; border: 0; border-radius: 0; }
+      .model-table { display: block; width: 100%; min-width: 0; background: transparent; }
+      .model-table thead { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+      .model-table tbody { display: grid; gap: 10px; width: 100%; }
+      .model-table tbody tr { display: block; min-width: 0; padding: 4px 12px; border: 1px solid var(--team-border); border-radius: 12px; background: var(--team-surface-raised); }
+      .model-table tbody tr:hover { background: var(--team-surface-raised); }
+      .model-table tbody td, .model-table tbody td:first-child { display: grid; grid-template-columns: minmax(5.5em, .34fr) minmax(0, 1fr); align-items: center; gap: 10px; width: auto; min-width: 0; padding: 10px 0; border-bottom: 1px solid var(--team-border); text-align: left; }
+      .model-table tbody td::before { color: var(--team-muted); content: attr(data-label); font-size: 11px; font-weight: 650; }
+      .model-table tbody td:last-child { border-bottom: 0; }
+      .model-table .enabled { justify-self: start; }
+      .model-table .model-name, .model-table .model-id { min-width: 0; overflow-wrap: anywhere; }
+      .model-table .capabilities { min-width: 0; gap: 5px; }
+      .model-table .capability { white-space: normal; }
+      .model-table .priority, .model-table .roles { width: 100%; min-width: 0; max-width: 100%; }
+      .model-table .roles { min-height: 88px; }
+    }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; } }
+  </style>
+</head>
+<body>
+<main>
+  <header class="hero">
+    <p class="eyebrow">TEAM WORKSPACE · CONTROL CENTER</p>
+    <h1>智能体团队 · 模型池与群聊协作</h1>
+    <p class="intro">选择团队工作流可调用的模型，并调节任务讨论与协作节奏。角色会依据工具、视觉、上下文长度和推理能力自动匹配；角色范围留空时，该模型可供所有角色使用。</p>
+  </header>
+  <section class="panel" aria-label="团队协作设置">
+    <div class="toolbar">
+      <button id="reload">读取模型目录</button>
+      <button id="save">保存配置</button>
+      <button id="selectAll" class="secondary">全选可用模型</button>
+      <span id="status" class="status" role="status" aria-live="polite"></span>
+    </div>
+    <div class="section-heading">
+      <div><h2>团队协作偏好</h2><p class="section-note">控制故障切换与子代理讨论节奏</p></div>
+    </div>
+    <div class="settings">
+      <label class="setting"><input id="fallback" type="checkbox" checked><span>模型故障时切换到候选模型</span></label>
+      <label class="setting"><span>最多切换次数</span><input id="maxSwitches" type="number" min="0" max="5" value="2"></label>
+      <label class="setting"><input id="preChatEnabled" type="checkbox" checked><span>默认开启任务前团队讨论会</span></label>
+      <label class="setting"><input id="teamChatEnabled" type="checkbox" checked><span>启用任务中子代理互聊与追问</span></label>
+      <label class="setting"><span>群聊默认最大轮次</span><input id="chatMaxRounds" type="number" min="2" max="24" value="8"></label>
+    </div>
+    <div class="section-heading">
+      <div><h2>角色分配预览</h2><p class="section-note">按能力与优先级为每个岗位选择匹配模型</p></div>
+    </div>
+    <div id="assignments" class="muted">选择模型后显示每个角色的匹配模型</div>
+  </section>
+  <section class="panel" aria-label="模型池">
+    <div class="section-heading" style="margin-top:0">
+      <div><h2>可用模型</h2><p class="section-note">启用模型并设置优先级与适用角色</p></div>
+    </div>
+    <div class="table-shell" role="region" aria-label="模型列表" tabindex="0">
+      <table class="model-table" role="table" aria-label="可用模型列表">
+        <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">启用</th><th scope="col" role="columnheader">供应商</th><th scope="col" role="columnheader">模型</th><th scope="col" role="columnheader">能力</th><th scope="col" role="columnheader">优先级</th><th scope="col" role="columnheader">角色范围</th></tr></thead>
+        <tbody id="rows" role="rowgroup"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+<script src="/__aicode/aicode.js"></script>
+<script>
+const roles = ['coordinator','researcher','implementer','validator','reviewer','integrator','diagnostician','handoff','retrospective'];
+let catalog = [];
+let saved = {modelPool: [], fallbackEnabled: true, maxModelSwitches: 2, teamChatEnabled: true, preChatEnabled: true, chatMaxRounds: 8};
+let assignments = {};
+let providerErrors = [];
+const status = text => document.querySelector('#status').textContent = text;
+const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
+function poolEntry(providerId, model) { return saved.modelPool.find(item => item.providerId === providerId && item.model === model.id); }
+function render() {
+  document.querySelector('#fallback').checked = saved.fallbackEnabled !== false;
+  document.querySelector('#maxSwitches').value = saved.maxModelSwitches ?? 2;
+  document.querySelector('#preChatEnabled').checked = saved.preChatEnabled !== false;
+  document.querySelector('#teamChatEnabled').checked = saved.teamChatEnabled !== false;
+  document.querySelector('#chatMaxRounds').value = saved.chatMaxRounds ?? 8;
+  const preview = document.querySelector('#assignments');
+  preview.innerHTML = roles.map(role => {
+    const assignment = assignments[role];
+    return `<span class="assignment"><b>${esc(role)}</b><span>${esc(assignment?.model || assignment?.error || '暂无匹配模型')}</span></span>`;
+  }).join('');
+  const rows = document.querySelector('#rows');
+  rows.innerHTML = catalog.map((item, index) => {
+    const entry = poolEntry(item.providerId, item);
+    const checked = entry ? entry.enabled !== false : false;
+    const priority = entry?.priority ?? (item.supportsTools ? 50 : 10);
+    const selectedRoles = entry?.roles || [];
+    return `<tr data-index="${index}" role="row">
+      <td data-label="启用" role="cell"><input class="enabled" type="checkbox" aria-label="${esc(item.displayName || item.id)} 启用" ${checked ? 'checked' : ''}></td>
+      <td data-label="供应商" role="cell">${esc(item.providerName || item.providerId)}</td>
+      <td data-label="模型" role="cell"><span class="model-name">${esc(item.displayName || item.id)}</span><span class="model-id">${esc(item.id)}</span></td>
+      <td data-label="能力" role="cell"><div class="capabilities">${item.supportsTools ? '<span class="capability primary">工具</span>' : ''}${item.supportsVision ? '<span class="capability primary">视觉</span>' : ''}${item.supportsReasoning ? '<span class="capability primary">推理</span>' : ''}${item.contextTokens ? `<span class="capability">${Math.round(item.contextTokens / 1000)}k 上下文</span>` : ''}</div></td>
+      <td data-label="优先级" role="cell"><input class="priority" type="number" min="0" max="1000" value="${priority}" aria-label="${esc(item.displayName || item.id)} 优先级"></td>
+      <td data-label="角色范围" role="cell"><select class="roles" multiple size="3" aria-label="${esc(item.displayName || item.id)} 角色范围">${roles.map(role => `<option value="${role}" ${selectedRoles.includes(role) ? 'selected' : ''}>${role}</option>`).join('')}</select></td>
+    </tr>`;
+  }).join('');
+}
+async function load() {
+  status('读取中…');
+  const [stored, providerResult] = await Promise.allSettled([
+    aicode.invoke('ui.getModelPool', {}),
+    aicode.model.listProviders()
+  ]);
+  if (stored.status === 'fulfilled') {
+    saved = stored.value.pool || saved;
+    assignments = stored.value.assignments || {};
+  }
+  providerErrors = [];
+  if (providerResult.status === 'rejected') {
+    providerErrors.push({ providerId: '', error: providerResult.reason?.message || String(providerResult.reason) });
+  } else {
+    const providers = Array.isArray(providerResult.value?.providers) ? providerResult.value.providers : [];
+    const results = await Promise.all(providers.filter(provider => provider.enabled && provider.hasKey && !provider.isPlugin).map(async provider => {
+      try {
+        const result = await aicode.model.listModels(provider.id);
+        return { provider, models: Array.isArray(result?.models) ? result.models : [] };
+      } catch (error) {
+        providerErrors.push({ providerId: provider.id, error: error?.message || String(error) });
+        return { provider, models: [] };
+      }
+    }));
+    catalog = results.flatMap(({provider, models}) => models
+      .filter(model => model && typeof model.id === 'string')
+      .map(model => ({providerId: provider.id, providerName: provider.name, ...model})));
+  }
+  render();
+  if (stored.status === 'rejected' && providerResult.status === 'rejected') {
+    status('模型池配置和模型目录读取均失败：' + (stored.reason?.message || '未知错误'));
+    return;
+  }
+  const errorText = providerErrors.length ? `；${providerErrors.length} 个供应商目录读取失败` : '';
+  status(`发现 ${catalog.length} 个模型，已启用 ${saved.modelPool.filter(item => item.enabled !== false).length} 个${errorText}`);
+}
+async function save() {
+  const entries = [];
+  document.querySelectorAll('#rows tr').forEach(row => {
+    const item = catalog[Number(row.dataset.index)];
+    const rolesSelected = [...row.querySelector('.roles').selectedOptions].map(option => option.value);
+    entries.push({ providerId: item.providerId, model: item.id, enabled: row.querySelector('.enabled').checked, priority: Number(row.querySelector('.priority').value) || 0, roles: rolesSelected, contextTokens: item.contextTokens, supportsTools: item.supportsTools, supportsVision: item.supportsVision, supportsReasoning: item.supportsReasoning, displayName: item.displayName });
+  });
+  try {
+    const fallbackEnabled = document.querySelector('#fallback').checked;
+    const maxModelSwitches = Math.max(0, Math.min(5, Number(document.querySelector('#maxSwitches').value) || 0));
+    const preChatEnabled = document.querySelector('#preChatEnabled').checked;
+    const teamChatEnabled = document.querySelector('#teamChatEnabled').checked;
+    const chatMaxRounds = Math.max(2, Math.min(24, Number(document.querySelector('#chatMaxRounds').value) || 8));
+    const result = await aicode.invoke('ui.saveModelPool', {
+      modelPool: entries,
+      fallbackEnabled,
+      maxModelSwitches,
+      preChatEnabled,
+      teamChatEnabled,
+      chatMaxRounds,
+      catalogReadFailedProviders: providerErrors.map(item => item.providerId).filter(Boolean)
+    });
+    saved = result.pool || saved;
+    assignments = result.assignments || assignments;
+    render();
+    status('配置已保存');
+  } catch (error) { status('保存失败：' + (error.message || error)); }
+}
+document.querySelector('#reload').onclick = load;
+document.querySelector('#save').onclick = save;
+document.querySelector('#selectAll').onclick = () => document.querySelectorAll('.enabled').forEach(input => input.checked = true);
+load();
+</script>
+</body>
+</html>

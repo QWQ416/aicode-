@@ -1,0 +1,320 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const {
+  MAX_TASK_ATTEMPTS,
+  WorkflowError,
+  parseJsonObject,
+  validateTaskGraph,
+  ensureQualityGates,
+  nextReadyBatch,
+  scopesConflict,
+  continuationRequested,
+  stateHasPendingTasks,
+  resolveWorkspacePath,
+  assertWriteScope,
+  createWorkflowHandlers,
+  buildPlanPrompt
+} = require('../src/core.cjs');
+
+const agentDir = path.join(__dirname, '..', 'agents');
+const fakeTools = [
+  ...['readFile', 'list', 'search', 'writeFile', 'editFile', 'Bash', 'terminal', 'websearch', 'webfetch'].map(name => ({
+    name, type: 'builtin', description: `${name} tool`, inputSchema: { type: 'object', properties: {} }
+  })),
+  { name: 'plugin__other__tool', type: 'plugin', description: 'filtered', inputSchema: { type: 'object' } }
+];
+
+function makeFakeHost(options = {}) {
+  const events = [];
+  const calls = [];
+  const state = {
+    plan: options.plan || { tasks: [{ id: 'inspect', role: 'researcher', title: 'Inspect', instruction: 'Inspect sources', dependsOn: [], writeScope: [], acceptance: 'Evidence recorded' }] },
+    streams: new Map(),
+    handles: new Map(),
+    activeTurn: ''
+  };
+  let streamNumber = 0;
+  let handleNumber = 0;
+  let holdFirstWorker = false;
+  let workerReadStarted;
+  const workerReadStartedPromise = new Promise(resolve => { workerReadStarted = resolve; });
+  let finishWorkerRead;
+  const workerReadGate = new Promise(resolve => { finishWorkerRead = resolve; });
+
+  async function hostCall(method, params = {}) {
+    calls.push({ method, params });
+    if (method === 'host.model.create' && options.failModels?.[params.model] > 0 &&
+        (!options.failModelRole || String(params.systemPrompt).includes(`团队工作流中的 ${options.failModelRole}`))) {
+      options.failModels[params.model] -= 1;
+      throw Object.assign(new Error(`simulated model failure: ${params.model}`), { code: 'MODEL_UNAVAILABLE' });
+    }
+    if (method === 'host.model.listProviders') return { providers: [{ id: 'p1', name: 'Test', enabled: true, hasKey: true, isPlugin: false, isDefault: true, defaultModel: 'm1', selectedModel: 'm1' }] };
+    if (method === 'host.model.listModels') return { providerId: params.providerId, models: [{ id: 'm1', displayName: 'Model', supportsTools: true, supportsVision: false }] };
+    if (method === 'host.tools.list') return { tools: fakeTools };
+    if (method === 'host.model.create') {
+      const id = `h${++handleNumber}`;
+      state.handles.set(id, { role: String(params.systemPrompt || '').match(/You are (\w+)|团队工作流中的 (\w+)/)?.[1] || String(params.systemPrompt || '').match(/团队工作流中的 (\w+)/)?.[1] || 'unknown', systemPrompt: params.systemPrompt });
+      return { handle: { id } };
+    }
+    if (method === 'host.model.start') {
+      const handle = state.handles.get(params.handleId);
+      const id = `s${++streamNumber}`;
+      const role = handle.role;
+      let final;
+      if (role === 'coordinator') {
+        final = { content: JSON.stringify(state.plan), usage: { input: 10, output: 20, cachedInput: 0, cacheCreation: 0 } };
+      } else if (role === 'integrator') {
+        final = { content: 'TEAM_RESULT', usage: { input: 5, output: 7, cachedInput: 0, cacheCreation: 0 } };
+      } else if (role === 'implementer' && options.toolCall) {
+        final = { content: '', toolCalls: [{ id: `call-${id}`, name: options.toolCall.name, arguments: options.toolCall.arguments }], usage: { input: 1, output: 1, cachedInput: 0, cacheCreation: 0 } };
+      } else {
+        final = { content: JSON.stringify({ outcome: 'pass', summary: `${role.toUpperCase()}_DONE`, evidence: ['mock tool result'], changedFiles: [], nextAction: '' }), usage: { input: 1, output: 2, cachedInput: 0, cacheCreation: 0 } };
+      }
+      state.streams.set(id, { final, done: false, role, readCount: 0 });
+      return { streamId: id };
+    }
+    if (method === 'host.model.read') {
+      const stream = state.streams.get(params.streamId);
+      if (!stream) throw Object.assign(new Error('missing stream'), { code: 'STREAM_NOT_FOUND' });
+      stream.readCount += 1;
+      if (options.cancelWhenWorkerReads && stream.role !== 'coordinator' && stream.role !== 'integrator' && !stream.cancelRequested) {
+        stream.cancelRequested = 'waiting';
+        holdFirstWorker = true;
+        workerReadStarted();
+        await workerReadGate;
+        if (stream.cancelRequested === true) return { streamId: params.streamId, events: [], cursor: 0, done: true, status: 'cancelled', error: { code: 'CANCELLED', message: 'cancelled' } };
+      }
+      if (stream.done) return { streamId: params.streamId, events: [], cursor: 0, done: true, status: 'success', final: stream.final };
+      stream.done = true;
+      return { streamId: params.streamId, events: [{ type: 'text', text: 'streamed' }], cursor: 1, done: true, status: 'success', final: stream.final };
+    }
+    if (method === 'host.model.cancel') {
+      const stream = state.streams.get(params.streamId);
+      if (stream) stream.cancelRequested = true;
+      return { ok: true };
+    }
+    if (method === 'host.model.close') return { ok: true };
+    if (method === 'host.tools.execute') {
+      return { status: 'success', data: { path: params.arguments.path || 'ok' } };
+    }
+    throw Object.assign(new Error(`unexpected host method ${method}`), { code: 'METHOD_UNKNOWN' });
+  }
+
+  function emitWorkflowEvent(turnId, event) {
+    events.push({ turnId, ...event });
+  }
+
+  function handlers(modelPool = null) {
+    return createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir, modelPool });
+  }
+
+  return { hostCall, emitWorkflowEvent, handlers, events, calls, state, workerReadStartedPromise, finishWorkerRead, get holdFirstWorker() { return holdFirstWorker; } };
+}
+
+async function collect(generator) {
+  const events = [];
+  let done;
+  while (true) {
+    const item = await generator.next();
+    if (item.done) { done = item.value; break; }
+    events.push(item.value);
+  }
+  return { events, done };
+}
+
+function request(overrides = {}) {
+  return {
+    sessionId: 'session-1', turnId: 'turn-1', userRequest: 'Do a team task', mode: 'build',
+    workspacePath: path.join(__dirname, 'fixture'), providerId: 'p1', model: 'm1', ...overrides
+  };
+}
+
+async function testTaskGraphValidation() {
+  assert.equal(parseJsonObject('```json\n{"tasks":[]}\n```').tasks.length, 0);
+  assert.throws(() => validateTaskGraph([{ id: 'x', role: 'reviewer', title: 'x', instruction: 'x', acceptance: 'x', dependsOn: ['missing'] }]), /未知任务/);
+  assert.throws(() => validateTaskGraph([
+    { id: 'a', role: 'reviewer', title: 'A', instruction: 'x', acceptance: 'x', dependsOn: ['b'] },
+    { id: 'b', role: 'reviewer', title: 'B', instruction: 'x', acceptance: 'x', dependsOn: ['a'] }
+  ]), /循环依赖/);
+  assert.throws(() => validateTaskGraph([{ id: 'impl', role: 'implementer', title: 'I', instruction: 'x', acceptance: 'x', dependsOn: [], writeScope: [] }]), /writeScope/);
+}
+
+async function testBatchingAndGates() {
+  const input = [
+    { id: 'research', role: 'researcher', title: 'R', instruction: 'x', acceptance: 'x', dependsOn: [], writeScope: [] },
+    { id: 'impl-a', role: 'implementer', title: 'A', instruction: 'x', acceptance: 'x', dependsOn: ['research'], writeScope: ['src/a'] },
+    { id: 'impl-b', role: 'implementer', title: 'B', instruction: 'x', acceptance: 'x', dependsOn: ['research'], writeScope: ['src/b'] }
+  ];
+  const tasks = ensureQualityGates(validateTaskGraph(input));
+  assert.equal(tasks.length, 5);
+  assert.deepEqual(tasks.find(task => task.role === 'reviewer').dependsOn.sort(), ['impl-a', 'impl-b', 'research', 'team-validation'].sort());
+  assert.equal(nextReadyBatch(tasks).length, 1);
+  tasks[0].status = 'completed';
+  const batch = nextReadyBatch(tasks);
+  assert.equal(batch.length, 2);
+  assert.equal(batch.every(task => task.role === 'implementer'), true);
+  assert.equal(scopesConflict('src/a', 'src/b'), false);
+  assert.equal(scopesConflict('src/a', 'src/a/child'), true);
+}
+
+async function testContinuationAndScopes() {
+  assert.equal(continuationRequested('继续'), true);
+  assert.equal(continuationRequested('继续优化插件'), true);
+  assert.equal(continuationRequested('continue building'), true);
+  assert.equal(continuationRequested('there is a continue button'), false);
+  assert.equal(stateHasPendingTasks({ schemaVersion: 1, status: 'blocked', tasks: [{ status: 'blocked', attempt: 1, dependsOn: [] }] }), false);
+  assert.equal(stateHasPendingTasks({ schemaVersion: 1, status: 'completed', tasks: [{ status: 'completed', dependsOn: [] }] }), false);
+  assert.equal(stateHasPendingTasks({ schemaVersion: 1, status: 'blocked', tasks: [
+    { id: 'blocked', status: 'blocked', attempt: 4, dependsOn: [] },
+    { id: 'dependent', status: 'blocked', attempt: 4, dependsOn: ['blocked'] }
+  ] }), false);
+  assert.equal(stateHasPendingTasks({ schemaVersion: 1, status: 'paused', finalizationPending: true, tasks: [{ status: 'completed', dependsOn: [] }] }), true);
+  const ws = path.join(__dirname, 'fixture');
+  assert.equal(resolveWorkspacePath(ws, 'src/a.js').target, path.join(ws, 'src/a.js'));
+  assert.throws(() => resolveWorkspacePath(ws, '../outside'), /超出当前工作区/);
+  assert.doesNotThrow(() => assertWriteScope({ role: 'implementer', writeScope: ['src/a'] }, { workspacePath: ws }, 'writeFile', { path: 'src/a/file.js' }));
+  assert.throws(() => assertWriteScope({ role: 'implementer', writeScope: ['src/a'] }, { workspacePath: ws }, 'writeFile', { path: 'src/b/file.js' }), /不在任务 writeScope/);
+}
+
+async function testCompleteWorkflow() {
+  const fake = makeFakeHost({ plan: { tasks: [{ id: 'research', role: 'researcher', title: 'Read sources', instruction: 'Read sources', dependsOn: [], writeScope: [], acceptance: 'Evidence exists' }] } });
+  const handlers = fake.handlers();
+  const result = await collect(handlers['wf.startTurn'](request()));
+  assert.equal(result.events.at(-1).type, 'completed');
+  assert.equal(result.events.at(-1).workflowState.status, 'completed');
+  assert.equal(result.events.some(event => event.type === 'tool.finished' && event.toolName === 'local.teamwork:researcher'), true);
+  assert.equal(result.events.at(-1).workflowState.tasks.find(task => task.id === 'research').result.includes('RESEARCHER_DONE'), true);
+  assert.equal(result.events.some(event => event.type === 'tool.started' && event.toolName === 'local.teamwork:researcher'), true);
+  assert.equal(fake.calls.some(call => call.method === 'host.model.create' && call.params.systemPrompt), true);
+  const workerTools = fake.calls.find(call => call.method === 'host.model.start' && call.params.tools?.length)?.params.tools || [];
+  assert(workerTools.every(tool => tool.type === 'app' && !tool.name.startsWith('plugin__')));
+}
+
+async function testImplementerToolScopeAndQualityGates() {
+  const fake = makeFakeHost({
+    plan: { tasks: [{ id: 'edit', role: 'implementer', title: 'Edit source', instruction: 'Edit src/a.js', dependsOn: [], writeScope: ['src/a.js'], acceptance: 'Unit test passes' }] },
+    toolCall: { name: 'writeFile', arguments: { path: 'src/a.js', content: 'updated' } }
+  });
+  const result = await collect(fake.handlers()['wf.startTurn'](request()));
+  assert.equal(result.events.at(-1).type, 'completed');
+  const executed = fake.calls.find(call => call.method === 'host.tools.execute');
+  assert.equal(executed.params.name, 'writeFile');
+  assert.equal(executed.params.sessionId, 'plugin:local.teamwork:session-1:turn-1:edit');
+  const taskStates = result.events.at(-1).workflowState.tasks;
+  assert(taskStates.some(task => task.role === 'validator'));
+  assert(taskStates.some(task => task.role === 'reviewer'));
+
+  const badFake = makeFakeHost({
+    plan: { tasks: [{ id: 'edit', role: 'implementer', title: 'Edit source', instruction: 'Edit source', dependsOn: [], writeScope: ['src/a.js'], acceptance: 'Done' }] },
+    toolCall: { name: 'writeFile', arguments: { path: 'src/b.js', content: 'outside' } }
+  });
+  const badResult = await collect(badFake.handlers()['wf.startTurn'](request({ turnId: 'turn-bad' })));
+  assert.equal(badFake.calls.some(call => call.method === 'host.tools.execute'), false);
+  assert.equal(badResult.events.at(-1).workflowState.tasks.find(task => task.id === 'edit').status, 'blocked');
+}
+
+async function testModelPoolAssignmentAndFailover() {
+  const poolModule = require('../src/model-pool.cjs');
+  const pool = poolModule.normalizePool({ modelPool: [
+    { providerId: 'p1', model: 'm1', enabled: true, priority: 50, roles: [] },
+    { providerId: 'p1', model: 'm2', enabled: true, priority: 40, roles: [] }
+  ], fallbackEnabled: true, maxModelSwitches: 1 });
+  const modelPool = {
+    ...poolModule,
+    recordModelHealth: async () => {},
+    loadPool: async () => pool,
+    modelCatalog: async () => ({ catalog: [
+      { providerId: 'p1', id: 'm1', contextTokens: 128000, supportsTools: true, supportsVision: false, supportsReasoning: true },
+      { providerId: 'p1', id: 'm2', contextTokens: 64000, supportsTools: true, supportsVision: false, supportsReasoning: true }
+    ] })
+  };
+  const fake = makeFakeHost({ failModels: { m1: 1 }, failModelRole: 'researcher', plan: { tasks: [
+    { id: 'research', role: 'researcher', title: 'Read sources', instruction: 'Read sources', dependsOn: [], writeScope: [], acceptance: 'Evidence exists' }
+  ] } });
+  const result = await collect(fake.handlers(modelPool)['wf.startTurn'](request({ providerId: undefined, model: undefined })));
+  assert.equal(result.events.at(-1).workflowState.status, 'completed');
+  const created = fake.calls.filter(call => call.method === 'host.model.create').map(call => call.params.model);
+  assert(created.includes('m2'));
+  assert(created.filter(model => model === 'm1').length >= 1);
+  const assignments = result.events.at(-1).workflowState.modelAssignments;
+  assert.equal(assignments.researcher.model, 'm2');
+  assert.equal(assignments.researcher.failedModels.includes('p1:m1'), true);
+
+  const exhaustedPool = poolModule.normalizePool({ modelPool: [
+    { providerId: 'p1', model: 'm1', enabled: true, priority: 50, roles: [] },
+    { providerId: 'p1', model: 'm2', enabled: true, priority: 40, roles: [] }
+  ], fallbackEnabled: true, maxModelSwitches: 2 });
+  const exhaustedModelPool = {
+    loadPool: async () => exhaustedPool,
+    modelCatalog: async () => ({ catalog: [
+      { providerId: 'p1', id: 'm1', contextTokens: 128000, supportsTools: true, supportsVision: false, supportsReasoning: true },
+      { providerId: 'p1', id: 'm2', contextTokens: 64000, supportsTools: true, supportsVision: false, supportsReasoning: true }
+    ] }),
+    chooseModel: poolModule.chooseModel,
+    markFailure: poolModule.markFailure,
+    markSuccess: poolModule.markSuccess
+  };
+  const exhaustedFake = makeFakeHost({ failModels: { m1: 1, m2: 1 }, failModelRole: 'coordinator' });
+  await assert.rejects(
+    exhaustedFake.handlers(exhaustedModelPool)['team.chat']({ topic: '模型故障切换耗尽', participants: ['coordinator', 'researcher'], maxRounds: 2 }),
+    error => error.code === 'MODEL_UNAVAILABLE' && error.message === 'simulated model failure: m2'
+  );
+}
+
+async function testSessionConcurrencyGuard() {
+  const fake = makeFakeHost({ cancelWhenWorkerReads: true, plan: { tasks: [{ id: 'research', role: 'researcher', title: 'Long read', instruction: 'Read slowly', dependsOn: [], writeScope: [], acceptance: 'Read complete' }] } });
+  const handlers = fake.handlers();
+  const generator = handlers['wf.startTurn'](request({ turnId: 'turn-one' }));
+  const collecting = collect(generator);
+  await fake.workerReadStartedPromise;
+  await assert.rejects(() => collect(handlers['wf.startTurn'](request({ turnId: 'turn-two' }))), error => error.code === 'WORKFLOW_BUSY');
+  await handlers['wf.cancelTurn']({ sessionId: 'session-1', turnId: 'turn-one' });
+  fake.finishWorkerRead();
+  await collecting;
+}
+
+async function testContinuationAndCancellation() {
+  const first = makeFakeHost({ plan: { tasks: [{ id: 'research', role: 'researcher', title: 'Read sources', instruction: 'Read sources', dependsOn: [], writeScope: [], acceptance: 'Evidence exists' }] } });
+  const initial = await collect(first.handlers()['wf.startTurn'](request()));
+  const state = initial.events.at(-1).workflowState;
+  const resumed = await collect(first.handlers()['wf.startTurn'](request({ userRequest: '继续', workflowState: state, turnId: 'turn-2' })));
+  assert.equal(resumed.events.at(-1).type, 'completed');
+  assert.equal(resumed.events.at(-1).workflowState.status, 'completed');
+
+  const fake = makeFakeHost({ cancelWhenWorkerReads: true, plan: { tasks: [{ id: 'research', role: 'researcher', title: 'Long read', instruction: 'Read slowly', dependsOn: [], writeScope: [], acceptance: 'Read complete' }] } });
+  const cancelHandlers = fake.handlers();
+  const generator = cancelHandlers['wf.startTurn'](request({ turnId: 'turn-cancel' }));
+  const received = [];
+  let complete = false;
+  const collecting = (async () => { while (true) { const step = await generator.next(); if (step.done) { complete = true; return step.value; } received.push(step.value); } })();
+  await fake.workerReadStartedPromise;
+  const cancel = await cancelHandlers['wf.cancelTurn']({ sessionId: 'session-1', turnId: 'turn-cancel' });
+  fake.finishWorkerRead();
+  assert.equal(cancel.accepted, true);
+  await collecting;
+  assert.equal(complete, true);
+  assert(received.some(event => event.type === 'completed' && event.workflowState.status === 'paused'));
+}
+
+async function main() {
+  await testTaskGraphValidation();
+  await testBatchingAndGates();
+  await testContinuationAndScopes();
+  await testCompleteWorkflow();
+  await testImplementerToolScopeAndQualityGates();
+  await testModelPoolAssignmentAndFailover();
+  await testSessionConcurrencyGuard();
+  await testContinuationAndCancellation();
+  console.log('PASS task graph validation');
+  console.log('PASS dependency batching and mandatory quality gates');
+  console.log('PASS continuation detection and write scopes');
+  console.log('PASS streamed workflow and role-scoped tools');
+  console.log('PASS implementer write-scope enforcement');
+  console.log('PASS role model assignment, model-pool failover, and final-error preservation');
+  console.log('PASS same-session concurrency guard');
+  console.log('PASS continuation and cancellation');
+}
+
+main().catch(error => { console.error(error.stack || error); process.exitCode = 1; });

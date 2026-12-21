@@ -1,0 +1,70 @@
+{
+  "type": "object",
+  "properties": {
+    "topic": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000
+    },
+    "participants": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 9,
+      "items": {
+        "type": "string",
+        "enum": [
+          "coordinator",
+          "researcher",
+          "implementer",
+          "validator",
+          "reviewer",
+          "integrator",
+          "diagnostician",
+          "handoff",
+          "retrospective"
+        ]
+      }
+    },
+    "maxRounds": {
+      "type": "integer",
+      "minimum": 2,
+      "maximum": 24
+    },
+    "maxTotalTokens": {
+      "type": "integer",
+      "minimum": 2000,
+      "maximum": 200000
+    },
+    "workspacePath": {
+      "type": "string",
+      "maxLength": 4096
+    },
+    "sessionId": {
+      "type": "string",
+      "maxLength": 256
+    },
+    "turnId": {
+      "type": "string",
+      "maxLength": 256
+    },
+    "providerId": {
+      "type": "string",
+      "maxLength": 200
+    },
+    "model": {
+      "type": "string",
+      "maxLength": 300
+    },
+    "reasoningEffort": {
+      "type": "string",
+      "maxLength": 64
+    },
+    "chatState": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "topic"
+  ],
+  "additionalProperties": false
+}
