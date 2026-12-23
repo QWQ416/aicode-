@@ -1,13 +1,13 @@
 {
   "$schema": "https://raw.githubusercontent.com/jieapi/AiCode/main/plugins/schema/plugin.schema.json",
   "manifestVersion": 1,
-  "id": "local.teamwork",
+  "id": "qwq416.teamwork",
   "name": {
     "default": "Agent Teamwork",
     "zh-CN": "智能体团队协作"
   },
   "version": "1.7.4",
-  "publisher": "local",
+  "publisher": "qwq416",
   "repository": "https://github.com/QWQ416/aicode-",
   "description": {
     "default": "An executable multi-agent workflow with in-process agent group chat, peer-to-peer Q&A messaging, default-on configurable kickoff discussions, user-selected model pools, resilient model routing, serialized versioned checkpoints, permission-checked host tools, resumable state, and streamed progress.",
