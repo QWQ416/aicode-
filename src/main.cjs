@@ -73,7 +73,7 @@ async function runTeamWorkflowTool(args = {}) {
     : (process.env.AICODE_WORKSPACE || process.cwd());
   const sessionId = typeof args.sessionId === 'string' && args.sessionId.trim()
     ? args.sessionId.trim().slice(0, 256)
-    : `plugin:local.teamwork:${crypto.createHash('sha256').update(workspacePath).digest('hex').slice(0, 24)}`;
+    : `plugin:qwq416.teamwork:${crypto.createHash('sha256').update(workspacePath).digest('hex').slice(0, 24)}`;
   const turnId = typeof args.turnId === 'string' && args.turnId.trim()
     ? args.turnId.trim().slice(0, 256)
     : `team-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
@@ -91,6 +91,8 @@ async function runTeamWorkflowTool(args = {}) {
     ...(typeof args.enableTeamChat === 'boolean' ? { enableTeamChat: args.enableTeamChat } : {}),
     ...(typeof args.preChat === 'boolean' ? { preChat: args.preChat } : {}),
     ...(Number.isFinite(Number(args.chatMaxRounds)) ? { chatMaxRounds: Number(args.chatMaxRounds) } : {}),
+    executionBudgetMs: typeof args.executionBudgetMs === 'number' && Number.isFinite(args.executionBudgetMs)
+      ? args.executionBudgetMs : 105000,
     ...(Array.isArray(args.recentMessages) ? { recentMessages: args.recentMessages.slice(-8) } : {}),
     ...(args.workflowState && typeof args.workflowState === 'object' && !Array.isArray(args.workflowState)
       ? { workflowState: args.workflowState } : {})
@@ -149,7 +151,7 @@ async function runTeamChatTool(args = {}) {
     : (process.env.AICODE_WORKSPACE || process.cwd());
   const sessionId = typeof args.sessionId === 'string' && args.sessionId.trim()
     ? args.sessionId.trim().slice(0, 256)
-    : `plugin:local.teamwork:chat:${crypto.createHash('sha256').update(workspacePath).digest('hex').slice(0, 24)}`;
+    : `plugin:qwq416.teamwork:chat:${crypto.createHash('sha256').update(workspacePath).digest('hex').slice(0, 24)}`;
   const turnId = typeof args.turnId === 'string' && args.turnId.trim()
     ? args.turnId.trim().slice(0, 256)
     : `chat-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;

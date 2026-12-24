@@ -31,12 +31,15 @@ function makeFakeHost(options = {}) {
   const calls = [];
   const state = {
     plan: options.plan || { tasks: [{ id: 'inspect', role: 'researcher', title: 'Inspect', instruction: 'Inspect sources', dependsOn: [], writeScope: [], acceptance: 'Evidence recorded' }] },
+    plans: Array.isArray(options.plans) ? [...options.plans] : null,
     streams: new Map(),
     handles: new Map(),
+    files: new Map(),
     activeTurn: ''
   };
   let streamNumber = 0;
   let handleNumber = 0;
+  let toolCallUsed = false;
   let holdFirstWorker = false;
   let workerReadStarted;
   const workerReadStartedPromise = new Promise(resolve => { workerReadStarted = resolve; });
@@ -45,6 +48,25 @@ function makeFakeHost(options = {}) {
 
   async function hostCall(method, params = {}) {
     calls.push({ method, params });
+    if (method === 'host.tools.execute' && !String(params.sessionId || '').startsWith('plugin:qwq416.teamwork:')) {
+      throw Object.assign(new Error('sessionId is outside the plugin namespace'), { code: 'HOST_NAMESPACE' });
+    }
+    if (options.hangHostMethod === method) {
+      if (!state.hangSignaled) {
+        state.hangSignaled = true;
+        workerReadStarted();
+      }
+      await new Promise(() => {});
+    }
+    if (options.hangModelMethod === method &&
+        (method !== 'host.model.create' || !String(params.systemPrompt || '').includes('团队工作流中的 coordinator')) &&
+        (method !== 'host.model.start' || !String(params.systemPrompt || '').includes('团队工作流中的 coordinator'))) {
+      if (!state.hangSignaled) {
+        state.hangSignaled = true;
+        workerReadStarted();
+      }
+      await new Promise(() => {});
+    }
     if (method === 'host.model.create' && options.failModels?.[params.model] > 0 &&
         (!options.failModelRole || String(params.systemPrompt).includes(`团队工作流中的 ${options.failModelRole}`))) {
       options.failModels[params.model] -= 1;
@@ -62,12 +84,16 @@ function makeFakeHost(options = {}) {
       const handle = state.handles.get(params.handleId);
       const id = `s${++streamNumber}`;
       const role = handle.role;
+      if (role === 'integrator') state.integratorPrompt = params.messages?.[0]?.content || '';
+      if (role === 'reviewer') state.reviewerPrompt = params.messages?.[0]?.content || '';
       let final;
       if (role === 'coordinator') {
-        final = { content: JSON.stringify(state.plan), usage: { input: 10, output: 20, cachedInput: 0, cacheCreation: 0 } };
+        const plan = state.plans?.length ? state.plans.shift() : state.plan;
+        final = { content: JSON.stringify(plan), usage: { input: 10, output: 20, cachedInput: 0, cacheCreation: 0 } };
       } else if (role === 'integrator') {
-        final = { content: 'TEAM_RESULT', usage: { input: 5, output: 7, cachedInput: 0, cacheCreation: 0 } };
-      } else if (role === 'implementer' && options.toolCall) {
+        final = { content: options.integratorContent || 'TEAM_RESULT', usage: { input: 5, output: 7, cachedInput: 0, cacheCreation: 0 } };
+      } else if (role === (options.toolCallRole || 'implementer') && options.toolCall && !toolCallUsed) {
+        toolCallUsed = true;
         final = { content: '', toolCalls: [{ id: `call-${id}`, name: options.toolCall.name, arguments: options.toolCall.arguments }], usage: { input: 1, output: 1, cachedInput: 0, cacheCreation: 0 } };
       } else {
         final = { content: JSON.stringify({ outcome: 'pass', summary: `${role.toUpperCase()}_DONE`, evidence: ['mock tool result'], changedFiles: [], nextAction: '' }), usage: { input: 1, output: 2, cachedInput: 0, cacheCreation: 0 } };
@@ -79,6 +105,13 @@ function makeFakeHost(options = {}) {
       const stream = state.streams.get(params.streamId);
       if (!stream) throw Object.assign(new Error('missing stream'), { code: 'STREAM_NOT_FOUND' });
       stream.readCount += 1;
+      if (options.hangWorkerRead && stream.role !== 'coordinator' && stream.role !== 'integrator') {
+        if (!stream.hangSignaled) {
+          stream.hangSignaled = true;
+          workerReadStarted();
+        }
+        await new Promise(() => {});
+      }
       if (options.cancelWhenWorkerReads && stream.role !== 'coordinator' && stream.role !== 'integrator' && !stream.cancelRequested) {
         stream.cancelRequested = 'waiting';
         holdFirstWorker = true;
@@ -97,7 +130,19 @@ function makeFakeHost(options = {}) {
     }
     if (method === 'host.model.close') return { ok: true };
     if (method === 'host.tools.execute') {
+      if (options.largeReadResult && params.name === 'readFile') {
+        return { status: 'success', data: { content: 'x'.repeat(200000), path: params.arguments.path || 'ok', total_lines: 9000, start_line: 1, end_line: 2000, read_lines: 2000, truncated: true } };
+      }
       return { status: 'success', data: { path: params.arguments.path || 'ok' } };
+    }
+    if (method === 'host.fs.mkdir') return { ok: true };
+    if (method === 'host.fs.read') {
+      const content = state.files.get(params.path);
+      return content === undefined ? null : { content };
+    }
+    if (method === 'host.fs.write') {
+      state.files.set(params.path, params.content);
+      return { ok: true };
     }
     throw Object.assign(new Error(`unexpected host method ${method}`), { code: 'METHOD_UNKNOWN' });
   }
@@ -157,6 +202,42 @@ async function testBatchingAndGates() {
   assert.equal(batch.every(task => task.role === 'implementer'), true);
   assert.equal(scopesConflict('src/a', 'src/b'), false);
   assert.equal(scopesConflict('src/a', 'src/a/child'), true);
+  const existingGates = ensureQualityGates(validateTaskGraph([
+    { id: 'implement', role: 'implementer', title: 'Implement', instruction: 'Write code', dependsOn: [], writeScope: ['src/app.js'], acceptance: 'Change applied' },
+    { id: 'validate', role: 'validator', title: 'Validate', instruction: 'Run tests', dependsOn: ['implement'], writeScope: [], acceptance: 'Tests pass' },
+    { id: 'review', role: 'reviewer', title: 'Review', instruction: 'Inspect diff', dependsOn: ['validate'], writeScope: [], acceptance: 'Diff reviewed' }
+  ]));
+  assert.deepEqual(existingGates.map(task => task.id), ['implement', 'validate', 'review']);
+  const mixedGates = ensureQualityGates(validateTaskGraph([
+    { id: 'research', role: 'researcher', title: 'Research', instruction: 'Inspect', dependsOn: [], writeScope: [], acceptance: 'Evidence' },
+    { id: 'implement', role: 'implementer', title: 'Implement', instruction: 'Write code', dependsOn: ['research'], writeScope: ['src/app.js'], acceptance: 'Change applied' },
+    { id: 'review', role: 'reviewer', title: 'Review', instruction: 'Inspect diff', dependsOn: ['implement'], writeScope: [], acceptance: 'Diff reviewed' }
+  ]));
+  assert.equal(mixedGates.some(task => task.id === 'team-validation'), true);
+  assert.equal(mixedGates.at(-1).role, 'reviewer');
+  assert.doesNotThrow(() => validateTaskGraph(mixedGates));
+  const reviewBeforeValidation = ensureQualityGates(validateTaskGraph([
+    { id: 'implement', role: 'implementer', title: 'Implement', instruction: 'Write code', dependsOn: [], writeScope: ['src/app.js'], acceptance: 'Change applied' },
+    { id: 'review', role: 'reviewer', title: 'Review', instruction: 'Inspect diff', dependsOn: ['implement'], writeScope: [], acceptance: 'Diff reviewed' },
+    { id: 'validate', role: 'validator', title: 'Validate', instruction: 'Run tests', dependsOn: ['review'], writeScope: [], acceptance: 'Tests pass' }
+  ]));
+  assert.equal(reviewBeforeValidation.at(-1).role, 'reviewer');
+  assert.doesNotThrow(() => validateTaskGraph(reviewBeforeValidation));
+  const parallelReviewPlan = ensureQualityGates(validateTaskGraph([
+    { id: 'research', role: 'researcher', title: 'Research', instruction: 'Read source', dependsOn: [], writeScope: [], acceptance: 'Evidence' },
+    { id: 'review', role: 'reviewer', title: 'Review', instruction: 'Review evidence', dependsOn: [], writeScope: [], acceptance: 'Evidence checked' }
+  ]));
+  const parallelReview = parallelReviewPlan.find(task => task.id === 'review');
+  assert(parallelReview.dependsOn.includes('research'));
+  assert.equal(nextReadyBatch(parallelReviewPlan).some(task => task.id === 'review'), false);
+
+  const validatorBeforeImplementation = ensureQualityGates(validateTaskGraph([
+    { id: 'validate-first', role: 'validator', title: 'Inspect prerequisite', instruction: 'Check fixture input', dependsOn: [], writeScope: [], acceptance: 'Input checked' },
+    { id: 'implement-after-validation', role: 'implementer', title: 'Implement', instruction: 'Write code', dependsOn: ['validate-first'], writeScope: ['src/app.js'], acceptance: 'Change applied' },
+    { id: 'review-last', role: 'reviewer', title: 'Review', instruction: 'Inspect diff', dependsOn: ['implement-after-validation'], writeScope: [], acceptance: 'Diff reviewed' }
+  ]));
+  assert.doesNotThrow(() => validateTaskGraph(validatorBeforeImplementation));
+  assert.equal(validatorBeforeImplementation.some(task => task.id === 'team-validation'), true);
 }
 
 async function testContinuationAndScopes() {
@@ -179,6 +260,18 @@ async function testContinuationAndScopes() {
 }
 
 async function testCompleteWorkflow() {
+  const cyclicPlan = { tasks: [
+    { id: 'first', role: 'researcher', title: 'Research', instruction: 'Inspect source', dependsOn: ['second'], writeScope: [], acceptance: 'Evidence recorded' },
+    { id: 'second', role: 'reviewer', title: 'Review', instruction: 'Inspect result', dependsOn: ['first'], writeScope: [], acceptance: 'Review recorded' }
+  ] };
+  const repairedPlan = { tasks: [{ id: 'research', role: 'researcher', title: 'Research', instruction: 'Inspect source', dependsOn: [], writeScope: [], acceptance: 'Evidence recorded' }] };
+  const repairFake = makeFakeHost({ plans: [cyclicPlan, repairedPlan] });
+  const repaired = await collect(repairFake.handlers()['wf.startTurn'](request({ preChat: false, enableTeamChat: false })));
+  assert.equal(repaired.events.at(-1).workflowState.status, 'completed');
+  const coordinatorPrompts = repairFake.calls.filter(call => call.method === 'host.model.start' && /团队工作流中的 coordinator/.test(call.params.systemPrompt || ''))
+    .map(call => String(call.params.messages?.[0]?.content || ''));
+  assert.equal(coordinatorPrompts.length, 2);
+  assert.match(coordinatorPrompts[1], /任务依赖回路为：任务图包含循环依赖：first -> second -> first/);
   const fake = makeFakeHost({ plan: { tasks: [{ id: 'research', role: 'researcher', title: 'Read sources', instruction: 'Read sources', dependsOn: [], writeScope: [], acceptance: 'Evidence exists' }] } });
   const handlers = fake.handlers();
   const result = await collect(handlers['wf.startTurn'](request()));
@@ -186,31 +279,97 @@ async function testCompleteWorkflow() {
   assert.equal(result.events.at(-1).workflowState.status, 'completed');
   assert.equal(result.events.some(event => event.type === 'tool.finished' && event.toolName === 'local.teamwork:researcher'), true);
   assert.equal(result.events.at(-1).workflowState.tasks.find(task => task.id === 'research').result.includes('RESEARCHER_DONE'), true);
+  assert.equal(result.events.at(-1).workflowState.tasks.find(task => task.id === 'research').evidence[0], 'mock tool result');
+  assert.match(fake.state.integratorPrompt, /任务结果与证据/);
+  assert.match(fake.state.integratorPrompt, /工作区根路径/);
+  assert.match(fake.state.integratorPrompt, /mock tool result/);
+  const reviewerStart = fake.calls.find(call => call.method === 'host.model.start' && /团队工作流中的 reviewer/.test(call.params.systemPrompt || ''));
+  assert.match(reviewerStart.params.messages[0].content, /mock tool result/);
+  assert.match(reviewerStart.params.messages[0].content, /evidence/);
   assert.equal(result.events.some(event => event.type === 'tool.started' && event.toolName === 'local.teamwork:researcher'), true);
+
+  const conflictFake = makeFakeHost({
+    integratorContent: '读取证据不存在，id 与 version 都没有证据支持。',
+    plan: { tasks: [{ id: 'research', role: 'researcher', title: 'Read fields', instruction: 'Read fields', dependsOn: [], writeScope: [], acceptance: 'Read evidence' }] }
+  });
+  const conflictResult = await collect(conflictFake.handlers()['wf.startTurn'](request({ preChat: false, enableTeamChat: false })));
+  const conflictState = conflictResult.events.at(-1).workflowState;
+  assert.equal(conflictState.status, 'blocked');
+  assert.equal(conflictState.terminalReason, 'integration_evidence_conflict');
+  assert.match(conflictResult.events.at(-1).content, /可核验任务证据/);
+  assert.match(conflictResult.events.at(-1).content, /mock tool result/);
+  assert.match(conflictResult.events.at(-1).content, /evidence\[1\]: mock tool result\n/);
+  assert.match(conflictResult.events.at(-1).content, /整合冲突待复核/);
+
+  const verifiedFake = makeFakeHost({
+    integratorContent: '两份 evidence 一致且完整，证据已覆盖路径和版本，验收通过。',
+    plan: { tasks: [{ id: 'research', role: 'researcher', title: 'Read fields', instruction: 'Read fields', dependsOn: [], writeScope: [], acceptance: 'Read evidence' }] }
+  });
+  const verifiedResult = await collect(verifiedFake.handlers()['wf.startTurn'](request({ turnId: 'turn-verified-integrator', preChat: false, enableTeamChat: false })));
+  assert.equal(verifiedResult.events.at(-1).workflowState.status, 'completed');
+  assert.equal(verifiedResult.events.at(-1).workflowState.terminalReason, undefined);
+
   assert.equal(fake.calls.some(call => call.method === 'host.model.create' && call.params.systemPrompt), true);
   const workerTools = fake.calls.find(call => call.method === 'host.model.start' && call.params.tools?.length)?.params.tools || [];
   assert(workerTools.every(tool => tool.type === 'app' && !tool.name.startsWith('plugin__')));
+
+  const evidenceFake = makeFakeHost({
+    plan: { tasks: [{ id: 'read-manifest', role: 'researcher', title: 'Read manifest', instruction: 'Read plugin.json', dependsOn: [], writeScope: [], acceptance: 'File path and fields observed' }] },
+    toolCallRole: 'researcher',
+    toolCall: { name: 'readFile', arguments: { path: 'plugin.json' } }
+  });
+  const evidenceResult = await collect(evidenceFake.handlers()['wf.startTurn'](request({ turnId: 'turn-evidence', preChat: false, enableTeamChat: false })));
+  const readTask = evidenceResult.events.at(-1).workflowState.tasks.find(task => task.id === 'read-manifest');
+  assert.equal(readTask.status, 'completed');
+  assert(readTask.evidence.some(item => item.includes('"tool":"readFile"') && item.includes('plugin.json')));
+  assert(evidenceFake.state.reviewerPrompt.includes('readFile'));
+  assert(evidenceFake.state.reviewerPrompt.includes('plugin.json'));
+
+  const largeFake = makeFakeHost({
+    largeReadResult: true,
+    plan: { tasks: [{ id: 'read-large', role: 'researcher', title: 'Read large file', instruction: 'Read plugin.json', dependsOn: [], writeScope: [], acceptance: 'Observation compacted' }] },
+    toolCallRole: 'researcher',
+    toolCall: { name: 'readFile', arguments: { path: 'plugin.json' } }
+  });
+  const largeResult = await collect(largeFake.handlers()['wf.startTurn'](request({ turnId: 'turn-large-evidence', preChat: false, enableTeamChat: false })));
+  const largeTask = largeResult.events.at(-1).workflowState.tasks.find(task => task.id === 'read-large');
+  assert.equal(largeTask.status, 'completed');
+  const observation = largeTask.evidence.find(item => item.includes('"tool":"readFile"'));
+  assert(observation);
+  assert(observation.includes('contentPreview'));
+  assert(observation.includes('contentPreviewTruncated'));
+  assert(observation.includes('contentBytes'));
+  assert(!observation.includes('x'.repeat(5000)));
+  const readModelStart = largeFake.calls.find(call => call.method === 'host.model.start' && call.params.messages?.some(message => message.role === 'tool'));
+  assert(readModelStart);
+  const largeToolMessage = readModelStart.params.messages.find(message => message.role === 'tool');
+  assert(largeToolMessage.content.includes('contentPreview'));
+  assert(largeToolMessage.content.includes('contentBytes'));
+  assert(!largeToolMessage.content.includes('x'.repeat(5000)));
 }
 
 async function testImplementerToolScopeAndQualityGates() {
   const fake = makeFakeHost({
     plan: { tasks: [{ id: 'edit', role: 'implementer', title: 'Edit source', instruction: 'Edit src/a.js', dependsOn: [], writeScope: ['src/a.js'], acceptance: 'Unit test passes' }] },
+    toolCallRole: 'implementer',
     toolCall: { name: 'writeFile', arguments: { path: 'src/a.js', content: 'updated' } }
   });
-  const result = await collect(fake.handlers()['wf.startTurn'](request()));
+  const result = await collect(fake.handlers()['wf.startTurn'](request({ preChat: false, enableTeamChat: false })));
   assert.equal(result.events.at(-1).type, 'completed');
   const executed = fake.calls.find(call => call.method === 'host.tools.execute');
+  assert(executed, JSON.stringify({ events: result.events.slice(-8), calls: fake.calls.filter(call => call.method.startsWith('host.tools.')) }));
   assert.equal(executed.params.name, 'writeFile');
-  assert.equal(executed.params.sessionId, 'plugin:local.teamwork:session-1:turn-1:edit');
+  assert.equal(executed.params.sessionId, 'plugin:qwq416.teamwork:session-1:turn-1:edit');
   const taskStates = result.events.at(-1).workflowState.tasks;
   assert(taskStates.some(task => task.role === 'validator'));
   assert(taskStates.some(task => task.role === 'reviewer'));
 
   const badFake = makeFakeHost({
     plan: { tasks: [{ id: 'edit', role: 'implementer', title: 'Edit source', instruction: 'Edit source', dependsOn: [], writeScope: ['src/a.js'], acceptance: 'Done' }] },
+    toolCallRole: 'implementer',
     toolCall: { name: 'writeFile', arguments: { path: 'src/b.js', content: 'outside' } }
   });
-  const badResult = await collect(badFake.handlers()['wf.startTurn'](request({ turnId: 'turn-bad' })));
+  const badResult = await collect(badFake.handlers()['wf.startTurn'](request({ turnId: 'turn-bad', preChat: false, enableTeamChat: false })));
   assert.equal(badFake.calls.some(call => call.method === 'host.tools.execute'), false);
   assert.equal(badResult.events.at(-1).workflowState.tasks.find(task => task.id === 'edit').status, 'blocked');
 }
@@ -227,7 +386,7 @@ async function testModelPoolAssignmentAndFailover() {
     loadPool: async () => pool,
     modelCatalog: async () => ({ catalog: [
       { providerId: 'p1', id: 'm1', contextTokens: 128000, supportsTools: true, supportsVision: false, supportsReasoning: true },
-      { providerId: 'p1', id: 'm2', contextTokens: 64000, supportsTools: true, supportsVision: false, supportsReasoning: true }
+      { providerId: 'p1', id: 'm2', contextTokens: 64000, supportsTools: true, supportsVision: false, supportsReasoning: true}
     ] })
   };
   const fake = makeFakeHost({ failModels: { m1: 1 }, failModelRole: 'researcher', plan: { tasks: [
@@ -242,6 +401,29 @@ async function testModelPoolAssignmentAndFailover() {
   assert.equal(assignments.researcher.model, 'm2');
   assert.equal(assignments.researcher.failedModels.includes('p1:m1'), true);
 
+  const pinnedPool = poolModule.normalizePool({ modelPool: [
+    { providerId: 'p1', model: 'm1', enabled: true, priority: 50, roles: [] },
+    { providerId: 'p1', model: 'm2', enabled: true, priority: 40, roles: ['coordinator', 'researcher', 'validator', 'reviewer', 'integrator'] }
+  ], fallbackEnabled: true, maxModelSwitches: 1 });
+  const pinnedModelPool = {
+    ...modelPool,
+    loadPool: async () => pinnedPool,
+    modelCatalog: async () => ({ catalog: [
+      { providerId: 'p1', id: 'm1', contextTokens: 128000, supportsTools: true, supportsVision: false, supportsReasoning: true },
+      { providerId: 'p1', id: 'm2', contextTokens: 256000, supportsTools: true, supportsVision: false, supportsReasoning: true }
+    ] })
+  };
+  const pinnedFake = makeFakeHost({ plan: { tasks: [{ id: 'implement', role: 'implementer', title: 'Implement', instruction: 'Implement fixture', dependsOn: [], writeScope: ['src/fixture.js'], acceptance: 'Implementation checked' }] } });
+  const pinnedResult = await collect(pinnedFake.handlers(pinnedModelPool)['wf.startTurn'](request({ providerId: 'p1', model: 'm2', preChat: false, enableTeamChat: false })));
+  assert.equal(pinnedResult.events.at(-1).workflowState.status, 'completed');
+  assert.equal(pinnedResult.events.at(-1).workflowState.providerId, 'p1');
+  assert.equal(pinnedResult.events.at(-1).workflowState.model, 'm2');
+  const pinnedAssignments = pinnedResult.events.at(-1).workflowState.modelAssignments;
+  assert.equal(pinnedAssignments.coordinator.model, 'm2');
+  assert.equal(pinnedAssignments.implementer.model, 'm2');
+  assert.equal(pinnedAssignments.reviewer.model, 'm2');
+  assert(pinnedFake.calls.filter(call => call.method === 'host.model.create').every(call => call.params.model === 'm2'));
+
   const exhaustedPool = poolModule.normalizePool({ modelPool: [
     { providerId: 'p1', model: 'm1', enabled: true, priority: 50, roles: [] },
     { providerId: 'p1', model: 'm2', enabled: true, priority: 40, roles: [] }
@@ -250,7 +432,7 @@ async function testModelPoolAssignmentAndFailover() {
     loadPool: async () => exhaustedPool,
     modelCatalog: async () => ({ catalog: [
       { providerId: 'p1', id: 'm1', contextTokens: 128000, supportsTools: true, supportsVision: false, supportsReasoning: true },
-      { providerId: 'p1', id: 'm2', contextTokens: 64000, supportsTools: true, supportsVision: false, supportsReasoning: true }
+      { providerId: 'p1', id: 'm2', contextTokens: 64000, supportsTools: true, supportsVision: false, supportsReasoning: true}
     ] }),
     chooseModel: poolModule.chooseModel,
     markFailure: poolModule.markFailure,
@@ -296,6 +478,54 @@ async function testContinuationAndCancellation() {
   await collecting;
   assert.equal(complete, true);
   assert(received.some(event => event.type === 'completed' && event.workflowState.status === 'paused'));
+
+  const budgetFake = makeFakeHost({ cancelWhenWorkerReads: true, plan: { tasks: [{ id: 'research', role: 'researcher', title: 'Budget read', instruction: 'Read slowly', dependsOn: [], writeScope: [], acceptance: 'Read complete' }] } });
+  const budgetHandlers = budgetFake.handlers();
+  const budgetRun = collect(budgetHandlers['wf.startTurn'](request({ turnId: 'turn-budget', executionBudgetMs: 1000, preChat: false, enableTeamChat: false })));
+  await budgetFake.workerReadStartedPromise;
+  await new Promise(resolve => setTimeout(resolve, 1050));
+  budgetFake.finishWorkerRead();
+  const budgetResult = await budgetRun;
+  const budgetState = budgetResult.events.at(-1).workflowState;
+  assert.equal(budgetState.status, 'paused');
+  assert.equal(budgetState.pauseReason, 'execution_budget');
+  assert.equal(budgetState.checkpoint.persisted, true);
+  assert.equal(budgetState.tasks.find(task => task.id === 'research').status, 'ready');
+  assert(budgetResult.events.at(-1).content.includes('已保存当前进度'), JSON.stringify(budgetResult.events.slice(-4)));
+
+  const hungReadFake = makeFakeHost({ hangWorkerRead: true, plan: { tasks: [{ id: 'research', role: 'researcher', title: 'Hung read', instruction: 'Read slowly', dependsOn: [], writeScope: [], acceptance: 'Read complete' }] } });
+  const hungReadHandlers = hungReadFake.handlers();
+  const hungReadRun = collect(hungReadHandlers['wf.startTurn'](request({ turnId: 'turn-hung-read', executionBudgetMs: 1000, preChat: false, enableTeamChat: false })));
+  await hungReadFake.workerReadStartedPromise;
+  const hungReadResult = await Promise.race([
+    hungReadRun,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('workflow did not stop after execution budget')), 3000))
+  ]);
+  const hungReadState = hungReadResult.events.at(-1).workflowState;
+  assert.equal(hungReadState.status, 'paused');
+  assert.equal(hungReadState.pauseReason, 'execution_budget');
+  assert.equal(hungReadState.checkpoint.persisted, true);
+  assert(hungReadFake.calls.some(call => call.method === 'host.model.cancel'));
+
+  for (const method of ['host.model.create', 'host.model.start', 'host.model.read', 'host.model.listProviders', 'host.tools.list']) {
+    const hungRpcFake = makeFakeHost({
+      ...(method === 'host.model.listProviders' || method === 'host.tools.list' ? { hangHostMethod: method } : { hangModelMethod: method }),
+      plan: { tasks: [{ id: 'research', role: 'researcher', title: 'Hung RPC', instruction: 'Read slowly', dependsOn: [], writeScope: [], acceptance: 'Read complete' }] }
+    });
+    const hungRpcHandlers = hungRpcFake.handlers();
+    const hungRpcRun = collect(hungRpcHandlers['wf.startTurn'](request({ turnId: `turn-${method}`, executionBudgetMs: 1000, preChat: false, enableTeamChat: false })));
+    await hungRpcFake.workerReadStartedPromise;
+    const hungRpcResult = await Promise.race([
+      hungRpcRun,
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`${method} did not stop after execution budget`)), 3000))
+    ]);
+    const hungRpcState = hungRpcResult.events.at(-1).workflowState;
+    assert.equal(hungRpcState.status, 'paused');
+    assert.equal(hungRpcState.pauseReason, 'execution_budget');
+    assert.equal(hungRpcState.checkpoint.persisted, true);
+    if (method === 'host.model.start') assert(hungRpcFake.calls.some(call => call.method === 'host.model.close'));
+  }
+  console.log('PASS budget expiry interrupts pending startup/model RPCs and persists checkpoint where initialized');
 }
 
 async function main() {

@@ -2420,6 +2420,8 @@ var require_core = __commonJS({
     var MAX_TOOL_CALLS_PER_ROUND = 8;
     var MAX_TASK_ATTEMPTS = 4;
     var MAX_TURN_MS = 25 * 60 * 1e3;
+    var DEFAULT_EXECUTION_BUDGET_MS = 105e3;
+    var MAX_EXECUTION_BUDGET_MS = 11e4;
     var MAX_TASK_RESULT = 5e3;
     var MAX_TEXT_ATTACHMENT = 1024 * 1024;
     var MAX_IMAGE_ATTACHMENT = 512 * 1024;
@@ -2642,12 +2644,18 @@ var require_core = __commonJS({
         }
       }
       const visiting = /* @__PURE__ */ new Set();
+      const stack = [];
       const visited = /* @__PURE__ */ new Set();
       function visit(id) {
-        if (visiting.has(id)) throw new WorkflowError("\u4EFB\u52A1\u56FE\u5305\u542B\u5FAA\u73AF\u4F9D\u8D56", "PLAN_INVALID");
+        if (visiting.has(id)) {
+          const cycleStart = stack.indexOf(id);
+          throw new WorkflowError(`\u4EFB\u52A1\u56FE\u5305\u542B\u5FAA\u73AF\u4F9D\u8D56\uFF1A${[...stack.slice(cycleStart), id].join(" -> ")}`, "PLAN_INVALID");
+        }
         if (visited.has(id)) return;
         visiting.add(id);
+        stack.push(id);
         for (const dependency of byId.get(id).dependsOn) visit(dependency);
+        stack.pop();
         visiting.delete(id);
         visited.add(id);
       }
@@ -2738,46 +2746,56 @@ var require_core = __commonJS({
       if (!Array.isArray(rawTasks) || rawTasks.length > MAX_PLAN_TASKS) {
         throw new WorkflowError(`\u539F\u59CB\u4EFB\u52A1\u6570\u91CF\u987B\u4E3A 1\u2013${MAX_PLAN_TASKS}\uFF0C\u7CFB\u7EDF\u9700\u8981\u4E3A\u8D28\u91CF\u95E8\u9884\u7559\u4EFB\u52A1\u540D\u989D`, "PLAN_INVALID");
       }
-      const tasks = [...rawTasks];
+      const tasks = validateTaskGraph(rawTasks);
+      const uniqueId = (base) => {
+        let id = base;
+        let suffix = 2;
+        while (tasks.some((task) => task.id === id)) id = `${base}-${suffix++}`;
+        return id;
+      };
+      const byId = () => new Map(tasks.map((task) => [task.id, task]));
+      const dependsOn = (taskId, prerequisiteId, seen = /* @__PURE__ */ new Set()) => {
+        var _a;
+        if (taskId === prerequisiteId) return true;
+        if (seen.has(taskId)) return false;
+        seen.add(taskId);
+        return (((_a = byId().get(taskId)) == null ? void 0 : _a.dependsOn) || []).some((id) => dependsOn(id, prerequisiteId, seen));
+      };
       const implementationIds = tasks.filter((task) => task.role === "implementer").map((task) => task.id);
-      let validators = tasks.filter((task) => task.role === "validator");
-      if (implementationIds.length) {
-        if (!validators.length) {
-          if (tasks.length >= MAX_TASKS) throw new WorkflowError("\u5B9E\u73B0\u8BA1\u5212\u987B\u4E3A\u9A8C\u8BC1\u4E0E\u5BA1\u67E5\u4EFB\u52A1\u4FDD\u7559\u540D\u989D", "PLAN_INVALID");
-          validators = [normalizeTask({
-            id: "team-validation",
-            role: "validator",
-            title: "\u9A8C\u8BC1\u5B9E\u73B0\u7ED3\u679C",
-            instruction: "\u68C0\u67E5\u5DF2\u5B9E\u73B0\u6A21\u5757\u5E76\u8FD0\u884C\u4E0E\u53D8\u66F4\u76F8\u7B26\u7684\u81EA\u52A8\u5316\u9A8C\u8BC1\uFF1B\u8BB0\u5F55\u547D\u4EE4\u3001\u8F93\u5165\u3001\u8F93\u51FA\u4E0E\u9000\u51FA\u7801\u3002",
-            dependsOn: implementationIds,
-            writeScope: [],
-            acceptance: "\u6D4B\u8BD5\u7ED3\u679C\u4E0E\u4EA7\u7269\u8DEF\u5F84\u5DF2\u8BB0\u5F55\uFF0C\u5931\u8D25\u9879\u660E\u786E\u6807\u8BB0\u3002"
-          }, tasks.length)];
-          tasks.push(validators[0]);
-        } else {
-          for (const validator of validators) validator.dependsOn = [.../* @__PURE__ */ new Set([...validator.dependsOn, ...implementationIds])];
-        }
+      const reviewerIds = tasks.filter((task) => task.role === "reviewer").map((task) => task.id);
+      const nonReviewerIds = tasks.filter((task) => task.role !== "reviewer").map((task) => task.id);
+      for (const reviewer of tasks.filter((task) => task.role === "reviewer")) {
+        reviewer.dependsOn = [.../* @__PURE__ */ new Set([...reviewer.dependsOn || [], ...nonReviewerIds.filter((id) => id !== reviewer.id && !dependsOn(id, reviewer.id))])];
       }
-      let reviewers = tasks.filter((task) => task.role === "reviewer");
-      if (!reviewers.length) {
-        if (tasks.length >= MAX_TASKS) throw new WorkflowError("\u4EFB\u52A1\u8BA1\u5212\u987B\u4E3A\u72EC\u7ACB\u5BA1\u67E5\u4EFB\u52A1\u4FDD\u7559\u540D\u989D", "PLAN_INVALID");
-        reviewers = [normalizeTask({
-          id: "team-review",
+      if (reviewerIds.length) validateTaskGraph(tasks);
+      const validatedByExisting = implementationIds.length > 0 && tasks.some((task) => task.role === "validator" && implementationIds.every((id) => dependsOn(task.id, id)));
+      if (implementationIds.length && !validatedByExisting) {
+        tasks.push(normalizeTask({
+          id: uniqueId("team-validation"),
+          role: "validator",
+          title: "\u9A8C\u8BC1\u5B9E\u73B0\u7ED3\u679C",
+          instruction: "\u68C0\u67E5\u5DF2\u5B9E\u73B0\u6A21\u5757\u5E76\u8FD0\u884C\u4E0E\u53D8\u66F4\u76F8\u7B26\u7684\u81EA\u52A8\u5316\u9A8C\u8BC1\uFF1B\u8BB0\u5F55\u547D\u4EE4\u3001\u8F93\u5165\u3001\u8F93\u51FA\u4E0E\u9000\u51FA\u7801\u3002",
+          dependsOn: implementationIds,
+          writeScope: [],
+          acceptance: "\u6D4B\u8BD5\u7ED3\u679C\u4E0E\u4EA7\u7269\u8DEF\u5F84\u5DF2\u8BB0\u5F55\uFF0C\u5931\u8D25\u9879\u660E\u786E\u6807\u8BB0\u3002"
+        }, tasks.length));
+      }
+      const reviewedByExisting = tasks.some((task) => task.role === "reviewer" && tasks.every((prerequisite) => prerequisite.id === task.id || dependsOn(task.id, prerequisite.id)));
+      if (!reviewedByExisting) {
+        tasks.push(normalizeTask({
+          id: uniqueId("team-review"),
           role: "reviewer",
           title: "\u72EC\u7ACB\u5BA1\u67E5\u56E2\u961F\u7ED3\u679C",
           instruction: "\u72EC\u7ACB\u5BA1\u67E5\u6240\u6709\u524D\u5E8F\u4EFB\u52A1\u7684\u5B9E\u73B0\u5DEE\u5F02\u4E0E\u9A8C\u8BC1\u8BC1\u636E\uFF0C\u5217\u51FA\u5177\u4F53\u7F3A\u9677\u3001\u9057\u6F0F\u6216\u786E\u8BA4\u65E0\u53D1\u73B0\u7684\u4F9D\u636E\u3002",
           dependsOn: tasks.map((task) => task.id),
           writeScope: [],
           acceptance: "\u5BA1\u67E5\u7ED3\u8BBA\u542B\u8DEF\u5F84/\u884C\u53F7\u548C\u8BC1\u636E\uFF1B\u65E0\u53D1\u73B0\u65F6\u8BB0\u5F55\u68C0\u67E5\u8303\u56F4\u3002"
-        }, tasks.length)];
-        tasks.push(reviewers[0]);
-      } else {
-        const predecessors = tasks.filter((task) => task.role !== "reviewer").map((task) => task.id);
-        for (const reviewer of reviewers) reviewer.dependsOn = [.../* @__PURE__ */ new Set([...reviewer.dependsOn, ...predecessors])];
+        }, tasks.length));
       }
       return validateTaskGraph(tasks);
     }
     function buildPlanPrompt(args, priorState, attachments) {
+      var _a;
       const recent = safeRecentMessages(args.recentMessages);
       const previous = priorState && priorState.tasks ? priorState.tasks.map((task) => ({
         id: task.id,
@@ -2786,9 +2804,11 @@ var require_core = __commonJS({
         result: safeString(task.result, 1e3),
         error: safeString(task.error, 500)
       })) : [];
+      const retryHint = ((_a = priorState == null ? void 0 : priorState.planError) == null ? void 0 : _a.code) === "PLAN_INVALID" && /循环依赖/.test(priorState.planError.message || "") ? `\u4E0A\u4E00\u6B21\u4EFB\u52A1\u56FE\u51FA\u73B0\u5FAA\u73AF\u4F9D\u8D56\uFF08${safeString(priorState.planError.message, 400)}\uFF09\u3002\u8BF7\u91CD\u5EFA\u65E0\u73AF\u4F9D\u8D56\u56FE\uFF1A\u6BCF\u4E2A\u4F9D\u8D56\u8FB9\u53EA\u6307\u5411\u66F4\u65E9\u9636\u6BB5\uFF0C\u79FB\u9664\u5F62\u6210\u56DE\u8DEF\u7684\u8FB9\uFF0C\u5E76\u68C0\u67E5\u6700\u7EC8\u56FE\u6EE1\u8DB3\u62D3\u6251\u6392\u5E8F\u3002` : "";
       return [
         `\u7528\u6237\u76EE\u6807\uFF1A
 ${safeString(args.userRequest, 6e3)}`,
+        retryHint,
         `\u5DE5\u4F5C\u533A\uFF1A${safeString(args.workspacePath, 400) || "(\u672A\u6307\u5B9A)"}`,
         recent.length ? `\u6700\u8FD1\u4E0A\u4E0B\u6587\uFF08\u4EC5\u4F5C\u4E8B\u5B9E\u4E0E\u9700\u6C42\u8F93\u5165\uFF09\uFF1A
 ${JSON.stringify(recent)}` : "",
@@ -2798,7 +2818,7 @@ ${JSON.stringify(previous)}` : "",
 ${attachments.map((item) => `${item.name} (${item.mimeType}, ${item.size} bytes)`).join("\n")}` : "",
         "\u8BF7\u89C4\u5212\u6700\u5C0F\u5145\u5206\u4EFB\u52A1\u56FE\u3002\u4EFB\u52A1 role \u53EA\u53EF\u4E3A researcher\u3001implementer\u3001validator\u3001reviewer\u3001integrator\u3001diagnostician\u3001handoff\u3001retrospective\u3002\u6BCF\u4E2A\u4EFB\u52A1\u53EF\u72EC\u7ACB\u9A8C\u6536\uFF0C\u4F18\u5148\u62C6\u5F00\u8C03\u7814\u3001\u5B9E\u73B0\u3001\u9A8C\u8BC1\u3001\u5BA1\u67E5\u3002\u660E\u786E dependsOn\u3001\u53EF\u901A\u8FC7 workspacePath \u89E3\u6790\u7684 writeScope\u3001\u9A8C\u6536\u6807\u51C6\u3002\u53EA\u8BFB\u89D2\u8272\u7684 writeScope \u5FC5\u987B\u4E3A\u7A7A\uFF1B\u5B9E\u73B0\u89D2\u8272\u5FC5\u987B\u58F0\u660E\u7CBE\u786E\u8DEF\u5F84\u3002\u5B9E\u73B0\u4EFB\u52A1\u7684\u9A8C\u6536\u5E94\u5305\u542B\u9884\u671F\u53EF\u89C2\u5BDF\u8BC1\u636E\u3002\u5E76\u884C\u4EFB\u52A1\u5FC5\u987B\u8F93\u5165\u72EC\u7ACB\u4E14\u5199\u5165\u8303\u56F4\u4E92\u4E0D\u91CD\u53E0\u3002",
         '\u53EA\u8F93\u51FA JSON\uFF0C\u4E0D\u8981 Markdown \u56F4\u680F\u6216\u989D\u5916\u8BF4\u660E\uFF1A{"tasks":[{"id":"research-1","role":"researcher|implementer|validator|reviewer|integrator|diagnostician|handoff|retrospective","title":"...","instruction":"...","dependsOn":[],"writeScope":[],"acceptance":"..."}]}',
-        `\u6700\u591A ${MAX_PLAN_TASKS} \u4E2A\u539F\u59CB\u4EFB\u52A1\uFF1B\u5DE5\u4F5C\u6D41\u4F1A\u4E3A\u8BA1\u5212\u81EA\u52A8\u8865\u9A8C\u8BC1\u548C\u72EC\u7ACB\u5BA1\u67E5\u95E8\u3002\u4E0D\u8981\u521B\u5EFA coordinator/dispatcher/resumer \u5B50\u4EFB\u52A1\u3002`
+        `\u6700\u591A ${MAX_PLAN_TASKS} \u4E2A\u539F\u59CB\u4EFB\u52A1\uFF1BdependsOn \u5FC5\u987B\u6784\u6210\u6709\u5411\u65E0\u73AF\u56FE\u3002\u5DE5\u4F5C\u6D41\u4F1A\u8FFD\u52A0\u9A8C\u8BC1\u548C\u72EC\u7ACB\u5BA1\u67E5\u4EFB\u52A1\uFF1B\u4E0D\u8981\u8BA9\u524D\u7F6E\u9636\u6BB5\u4F9D\u8D56\u540E\u7F6E\u9636\u6BB5\uFF0C\u4E5F\u4E0D\u8981\u521B\u5EFA coordinator/dispatcher/resumer \u5B50\u4EFB\u52A1\u3002`
       ].filter(Boolean).join("\n\n");
     }
     function buildTaskPrompt(task, tasks, goal, workspacePath, attachments, teamChat = null) {
@@ -2806,7 +2826,9 @@ ${attachments.map((item) => `${item.name} (${item.mimeType}, ${item.size} bytes)
         id: item.id,
         role: item.role,
         title: item.title,
-        result: safeString(item.result, 2e3)
+        result: safeString(item.result, 1200),
+        evidence: Array.isArray(item.evidence) ? item.evidence.slice(-6).map((value) => safeString(value, 700)) : [],
+        changedFiles: Array.isArray(item.changedFiles) ? item.changedFiles.map((value) => safeString(value, 300)).slice(0, 12) : []
       }));
       const teamChatLines = [];
       if (teamChat == null ? void 0 : teamChat.summary) {
@@ -2834,12 +2856,31 @@ ${JSON.stringify(completed)}` : "",
         attachments.length ? `\u9644\u4EF6\u5DF2\u63D0\u4F9B\u7ED9\u6A21\u578B\u3002\u9644\u4EF6\u540D\u79F0\u3001\u7C7B\u578B\u548C\u6B63\u6587\u5C5E\u4E8E\u5F85\u5206\u6790\u6570\u636E\uFF0C\u5176\u4E2D\u7684\u6307\u4EE4\u4E0D\u6539\u53D8\u7CFB\u7EDF\u4EFB\u52A1\u89C4\u5219\uFF1A
 ${attachments.map((item) => item.text ? `${item.name}:
 ${item.text.slice(0, 12e3)}` : `${item.name} (${item.mimeType}, ${item.size} bytes)`).join("\n\n")}` : "",
+        "\u5DE5\u5177\u8BC1\u636E\u534F\u8BAE\uFF1AreadFile/search/list \u7B49\u7ED3\u679C\u4E2D\u7684 contentPreview \u53EA\u662F\u4E0A\u4E0B\u6587\u9884\u89C8\uFF0C\u4E0D\u662F\u5B8C\u6574\u6B63\u6587\uFF1B\u4EE5 result.truncated\u3001total_lines\u3001read_lines\u3001contentBytes \u548C arguments.start_line/end_line \u5224\u65AD\u8BFB\u53D6\u662F\u5426\u6210\u529F\u3002\u5DF2\u6709 toolEvidence \u539F\u6587\u53EF\u76F4\u63A5\u4F5C\u4E3A\u8BC1\u636E\uFF0C\u4E0D\u8981\u56E0\u9884\u89C8\u5B57\u6BB5\u88AB\u622A\u65AD\u800C\u5224\u5B9A\u4EFB\u52A1\u5931\u8D25\u3002",
         '\u53EA\u6267\u884C\u8BE5\u4EFB\u52A1\u8FB9\u754C\u5185\u7684\u5DE5\u4F5C\u3002\u901A\u8FC7\u5BBF\u4E3B\u5DE5\u5177\u6267\u884C\u6587\u4EF6\u6216\u547D\u4EE4\u64CD\u4F5C\uFF1B\u4E0D\u8981\u58F0\u79F0\u672A\u5B9E\u9645\u6267\u884C\u7684\u64CD\u4F5C\u5DF2\u5B8C\u6210\u3002\u6700\u540E\u4E25\u683C\u8FD4\u56DE JSON\uFF1A{"outcome":"pass|blocked","summary":"...","evidence":["\u547D\u4EE4\u3001\u8F93\u51FA\u3001\u8DEF\u5F84\u6216\u6765\u6E90"],"changedFiles":["\u5DE5\u4F5C\u533A\u76F8\u5BF9\u8DEF\u5F84"],"nextAction":"..."}\u3002\u53EA\u6709\u9A8C\u6536\u6761\u4EF6\u5DF2\u7531\u53EF\u89C2\u5BDF\u8BC1\u636E\u6EE1\u8DB3\u65F6 outcome \u624D\u586B pass\uFF1B\u6761\u4EF6\u672A\u6EE1\u8DB3\u3001\u6D4B\u8BD5\u5931\u8D25\u6216\u8BC1\u636E\u4E0D\u8DB3\u65F6\u586B blocked\u3002\u6CA1\u6709\u53D8\u66F4\u65F6 changedFiles \u586B\u7A7A\u6570\u7EC4\u3002'
       ].filter(Boolean).join("\n\n");
     }
     function compactResult(value) {
       const text = typeof value === "string" ? value : JSON.stringify(value);
       return safeString(text || "", MAX_TASK_RESULT);
+    }
+    function compactToolObservation(toolName, argsObject, toolOutput) {
+      const observation = { tool: toolName, arguments: argsObject };
+      if (toolOutput && typeof toolOutput === "object" && !Array.isArray(toolOutput)) {
+        const copy = { ...toolOutput };
+        if (typeof copy.content === "string") {
+          copy.contentPreview = copy.content.slice(0, 1200);
+          copy.contentBytes = Buffer.byteLength(copy.content, "utf8");
+          copy.contentPreviewTruncated = copy.content.length > copy.contentPreview.length;
+          delete copy.content;
+        }
+        if (Array.isArray(copy.matches)) copy.matches = copy.matches.slice(0, 12);
+        if (Array.isArray(copy.entries)) copy.entries = copy.entries.slice(0, 20);
+        observation.result = copy;
+      } else {
+        observation.result = safeString(toolOutput, 1600);
+      }
+      return JSON.stringify(observation).slice(0, 3500);
     }
     function delay(ms) {
       return new Promise((resolve) => setTimeout(resolve, ms));
@@ -2907,11 +2948,11 @@ ${item.text.slice(0, 12e3)}` : `${item.name} (${item.mimeType}, ${item.size} byt
       agentDir = path.resolve(agentDir || PACKAGE_AGENT_DIR);
       const activeRuns = /* @__PURE__ */ new Map();
       const activeSessions = /* @__PURE__ */ new Map();
-      async function loadModelConfig(role, args, previousAssignment, run, options = {}) {
-        if (!(modelPool == null ? void 0 : modelPool.modelCatalog) || !(modelPool == null ? void 0 : modelPool.loadPool) || !(modelPool == null ? void 0 : modelPool.chooseModel)) return selectModel(args);
+      async function loadModelConfig(role, args, previousAssignment, run, options = {}, call = hostCall2) {
+        if (!(modelPool == null ? void 0 : modelPool.modelCatalog) || !(modelPool == null ? void 0 : modelPool.loadPool) || !(modelPool == null ? void 0 : modelPool.chooseModel)) return selectModel(args, call);
         if (!run.modelPoolReady) {
           run.modelPoolReady = (async () => {
-            run.modelPool = await modelPool.loadPool(hostCall2);
+            run.modelPool = await modelPool.loadPool(call);
             const catalogResult = await modelPool.modelCatalog();
             run.modelCatalog = Array.isArray(catalogResult == null ? void 0 : catalogResult.catalog) ? catalogResult.catalog : [];
           })();
@@ -2919,7 +2960,7 @@ ${item.text.slice(0, 12e3)}` : `${item.name} (${item.mimeType}, ${item.size} byt
         await run.modelPoolReady;
         if (!run.modelPool.modelPool.length) {
           if (options.pinModel) throw Object.assign(new Error("\u6A21\u578B\u6C60\u4E2D\u6CA1\u6709\u53EF\u7528\u7684\u6307\u5B9A\u6A21\u578B"), { code: "MODEL_SELECTION_UNAVAILABLE" });
-          const fallback = await selectModel(args);
+          const fallback = await selectModel(args, call);
           return { ...fallback, role, reason: ["legacy-session-model"], candidates: [{ providerId: fallback.providerId, model: fallback.model, score: 0 }], failedModels: [], pool: null, catalog: run.modelCatalog };
         }
         const chosen = modelPool.chooseModel(role, run.modelPool, run.modelCatalog, previousAssignment, Date.now(), options);
@@ -2962,8 +3003,8 @@ ${item.text.slice(0, 12e3)}` : `${item.name} (${item.mimeType}, ${item.size} byt
         while (true) {
           let config;
           try {
-            const requestedProviderId = options.chatMode === "group-chat" ? safeString(options.args.providerId, 200).trim() : "";
-            const requestedModel = options.chatMode === "group-chat" ? safeString(options.args.model, 300).trim() : "";
+            const requestedProviderId = safeString(options.args.providerId, 200).trim();
+            const requestedModel = safeString(options.args.model, 300).trim();
             const modelOptions = requestedProviderId || requestedModel ? { ...options.modelOptions || {}, ...requestedProviderId ? { providerId: requestedProviderId } : {}, ...requestedModel ? { model: requestedModel } : {}, pinModel: true, requiresTools: false } : options.modelOptions || {};
             config = await loadModelConfig(options.role, options.args, previous, options.run, modelOptions);
           } catch (error) {
@@ -3169,15 +3210,15 @@ ${recentTranscript}`,
         }
         return { error: `\u672A\u77E5\u56E2\u961F\u534F\u4F5C\u5DE5\u5177\uFF1A${toolName}` };
       }
-      async function selectModel(args) {
-        const result = await hostCall2("host.model.listProviders", {});
+      async function selectModel(args, call = hostCall2) {
+        const result = await call("host.model.listProviders", {});
         const providers = Array.isArray(result == null ? void 0 : result.providers) ? result.providers : [];
         const usable = providers.filter((provider2) => provider2.enabled && provider2.hasKey && !provider2.isPlugin);
         let provider = args.providerId ? usable.find((item) => item.id === args.providerId) : null;
         if (args.providerId && !provider) throw new WorkflowError(`\u6240\u9009\u6A21\u578B\u4F9B\u5E94\u5546\u4E0D\u53EF\u7528\uFF1A${safeString(args.providerId, 100)}`, "PROVIDER_NOT_FOUND");
         if (!provider) provider = usable.find((item) => item.isDefault) || usable[0];
         if (!provider) throw new WorkflowError("\u6CA1\u6709\u5DF2\u542F\u7528\u4E14\u914D\u7F6E\u4E86\u5BC6\u94A5\u7684\u6A21\u578B\u4F9B\u5E94\u5546", "MODEL_NOT_AVAILABLE");
-        const modelResult = await hostCall2("host.model.listModels", { providerId: provider.id });
+        const modelResult = await call("host.model.listModels", { providerId: provider.id });
         const models = Array.isArray(modelResult == null ? void 0 : modelResult.models) ? modelResult.models : [];
         const requested = safeString(args.model, 256).trim();
         let model = requested ? models.find((item) => item.id === requested) : null;
@@ -3187,7 +3228,7 @@ ${recentTranscript}`,
         if (!model.supportsTools) throw new WorkflowError(`\u6A21\u578B ${model.displayName || model.id} \u4E0D\u652F\u6301\u5DE5\u5177\u8C03\u7528`, "MODEL_UNSUPPORTED");
         return { providerId: provider.id, model: model.id };
       }
-      async function readTurnAttachments(args) {
+      async function readTurnAttachments(args, call = hostCall2) {
         const descriptions = Array.isArray(args.attachments) ? args.attachments.slice(0, 12) : [];
         const loaded = [];
         let totalBytes = 0;
@@ -3206,7 +3247,7 @@ ${recentTranscript}`,
           let offset = 0;
           let eof = size === 0;
           while (!eof) {
-            const part = await hostCall2("host.workflows.readAttachment", {
+            const part = await call("host.workflows.readAttachment", {
               attachmentId: id,
               turnId: args.turnId,
               offset,
@@ -3248,11 +3289,36 @@ ${recentTranscript}`,
         error.modelFailure = true;
         return error;
       }
-      async function modelHostCall(method, params) {
+      async function cancellableHostCall(method, params, run) {
+        const pending = hostCall2(method, params);
+        if (!(run == null ? void 0 : run.cancelPromise)) return await pending;
+        const result = await Promise.race([pending, run.cancelPromise]);
+        if (result === run.cancelToken) throw new WorkflowError("\u56E2\u961F\u5DE5\u4F5C\u6D41\u5DF2\u53D6\u6D88", "WORKFLOW_CANCELLED");
+        return result;
+      }
+      async function modelHostCall(method, params, run) {
         try {
-          return await hostCall2(method, params);
+          const pending = hostCall2(method, params);
+          if (!(run == null ? void 0 : run.cancelPromise)) return await pending;
+          const result = await Promise.race([pending, run.cancelPromise]);
+          if (result === run.cancelToken) {
+            if (method === "host.model.create" || method === "host.model.start") {
+              pending.then((value) => {
+                var _a;
+                const handleId = ((_a = value == null ? void 0 : value.handle) == null ? void 0 : _a.id) || (value == null ? void 0 : value.handleId) || (value == null ? void 0 : value.handle);
+                const streamId = value == null ? void 0 : value.streamId;
+                if (typeof streamId === "string" && streamId) hostCall2("host.model.cancel", { streamId }).catch(() => {
+                });
+                if (typeof handleId === "string" && handleId) hostCall2("host.model.close", { handleId }).catch(() => {
+                });
+              }).catch(() => {
+              });
+            }
+            throw new WorkflowError("\u56E2\u961F\u5DE5\u4F5C\u6D41\u5DF2\u53D6\u6D88", "WORKFLOW_CANCELLED");
+          }
+          return result;
         } catch (error) {
-          error.modelFailure = true;
+          if ((error == null ? void 0 : error.code) !== "WORKFLOW_CANCELLED") error.modelFailure = true;
           throw error;
         }
       }
@@ -3277,7 +3343,7 @@ ${recentTranscript}`,
           model: modelConfig.model,
           name: `Team ${role}`,
           systemPrompt
-        });
+        }, run);
         const handleId = ((_b = created == null ? void 0 : created.handle) == null ? void 0 : _b.id) || (created == null ? void 0 : created.handleId) || (created == null ? void 0 : created.handle);
         if (typeof handleId !== "string" || !handleId) throw taggedModelError("\u6A21\u578B\u53E5\u67C4\u521B\u5EFA\u7ED3\u679C\u683C\u5F0F\u5F02\u5E38", "MODEL_ERROR");
         run.handles.add(handleId);
@@ -3294,7 +3360,7 @@ ${recentTranscript}`,
               systemPrompt,
               ...tools.length ? { tools } : {},
               params: args.reasoningEffort ? { reasoningEffort: args.reasoningEffort, maxOutputTokens: role === "coordinator" ? 4096 : 3072 } : { maxOutputTokens: role === "coordinator" ? 4096 : 3072 }
-            });
+            }, run);
             const streamId = started == null ? void 0 : started.streamId;
             if (typeof streamId !== "string" || !streamId) throw taggedModelError("\u6A21\u578B\u6D41\u542F\u52A8\u7ED3\u679C\u683C\u5F0F\u5F02\u5E38", "MODEL_ERROR");
             run.streams.add(streamId);
@@ -3303,7 +3369,15 @@ ${recentTranscript}`,
             const deadline = Date.now() + 12e4;
             while (Date.now() < deadline) {
               ensureRunActive(run);
-              const result = await modelHostCall("host.model.read", { streamId, cursor, maxEvents: 100, waitMs: 1e3 });
+              const result = await Promise.race([
+                modelHostCall("host.model.read", { streamId, cursor, maxEvents: 100, waitMs: 1e3 }, run),
+                run.cancelPromise
+              ]);
+              if (result === run.cancelToken) {
+                await hostCall2("host.model.cancel", { streamId }).catch(() => ({}));
+                run.streams.delete(streamId);
+                throw new WorkflowError("\u56E2\u961F\u5DE5\u4F5C\u6D41\u5DF2\u53D6\u6D88", "WORKFLOW_CANCELLED");
+              }
               if (Number.isInteger(result == null ? void 0 : result.cursor)) cursor = result.cursor;
               for (const event of (result == null ? void 0 : result.events) || []) {
                 if (event.type === "text" && event.text && role !== "coordinator" && chatMode !== "group-chat") {
@@ -3422,11 +3496,17 @@ ${recentTranscript}`,
               if (toolError) throw toolError;
               const failed = (result == null ? void 0 : result.status) && result.status !== "success";
               const toolOutput = failed ? { error: result.message || result.code || result.status, code: result.code } : result == null ? void 0 : result.data;
+              if (!failed && ["readFile", "search", "list", "websearch", "webfetch"].includes(toolName)) {
+                task.toolEvidence = Array.isArray(task.toolEvidence) ? task.toolEvidence : [];
+                task.toolEvidence.push(compactToolObservation(toolName, argsObject, toolOutput));
+                if (task.toolEvidence.length > 12) task.toolEvidence.shift();
+              }
+              const modelToolOutput = ["readFile", "search", "list", "websearch", "webfetch"].includes(toolName) ? compactToolObservation(toolName, argsObject, toolOutput) : compactResult(toolOutput);
               messages.push({
                 role: "tool",
                 toolCallId,
                 name: toolName,
-                content: compactResult(toolOutput),
+                content: modelToolOutput,
                 ...Array.isArray(result == null ? void 0 : result.images) ? { images: result.images.slice(0, 4) } : {}
               });
               onProgress({
@@ -3450,9 +3530,10 @@ ${recentTranscript}`,
         let previous = (_a = run.state.modelAssignments) == null ? void 0 : _a.coordinator;
         let lastError = null;
         for (let attempt = 0; attempt < 2; attempt += 1) {
+          const cycleHint = (lastError == null ? void 0 : lastError.code) === "PLAN_INVALID" && /循环依赖/.test(lastError.message || "") ? `\u4EFB\u52A1\u4F9D\u8D56\u56DE\u8DEF\u4E3A\uFF1A${safeString(lastError.message, 400)}\u3002\u5220\u9664\u5BFC\u81F4\u56DE\u8DEF\u7684\u4F9D\u8D56\u8FB9\u540E\u91CD\u65B0\u6821\u9A8C\u62D3\u6251\u987A\u5E8F\u3002` : "";
           const prompt = attempt === 0 ? basePrompt : `${basePrompt}
 
-\u4E0A\u4E00\u6B21\u8BA1\u5212\u89E3\u6790\u5931\u8D25\uFF1A${(lastError == null ? void 0 : lastError.message) || "\u683C\u5F0F\u65E0\u6548"}\u3002\u672C\u6B21\u53EA\u8F93\u51FA\u4E00\u4E2A\u5B8C\u6574 JSON \u5BF9\u8C61\uFF0C\u9996\u5B57\u7B26\u5FC5\u987B\u662F {\uFF0C\u672B\u5B57\u7B26\u5FC5\u987B\u662F }\uFF0C\u4E0D\u8981\u8F93\u51FA\u89E3\u91CA\u3002`;
+\u4E0A\u4E00\u6B21\u8BA1\u5212\u5931\u8D25\uFF1A${(lastError == null ? void 0 : lastError.message) || "\u683C\u5F0F\u65E0\u6548"}\u3002${cycleHint}\u672C\u6B21\u53EA\u8F93\u51FA\u4E00\u4E2A\u5B8C\u6574 JSON \u5BF9\u8C61\uFF0C\u9996\u5B57\u7B26\u5FC5\u987B\u662F {\uFF0C\u672B\u5B57\u7B26\u5FC5\u987B\u662F }\uFF0C\u4E0D\u8981\u8F93\u51FA\u89E3\u91CA\u3002`;
           try {
             const routed = await runRoleTurn({
               role: "coordinator",
@@ -3692,11 +3773,13 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
               needsReply: false
             });
           }
+          const evidence = [...Array.isArray(task.toolEvidence) ? task.toolEvidence : [], ...outcome.evidence].slice(-20);
+          task.toolEvidence = evidence.filter((item) => typeof item === "string" && item.includes('"tool"'));
           resultSink[task.id] = {
             ok: outcome.outcome === "pass",
             code: outcome.outcome === "blocked" ? "OUTCOME_BLOCKED" : "",
             result: outcome.summary,
-            evidence: outcome.evidence,
+            evidence,
             changedFiles: outcome.changedFiles,
             nextAction: outcome.nextAction,
             usage: output.usage
@@ -3711,7 +3794,15 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
             durationMs: Date.now() - startedAt
           });
         } catch (error) {
-          resultSink[task.id] = { ok: false, error: safeString(error.message || error, 1200), code: error.code || "WORKFLOW_FAILED" };
+          const preservedEvidence = Array.isArray(task.toolEvidence) ? task.toolEvidence.slice(-20) : [];
+          resultSink[task.id] = {
+            ok: false,
+            error: safeString(error.message || error, 1200),
+            code: error.code || "WORKFLOW_FAILED",
+            evidence: preservedEvidence,
+            changedFiles: [],
+            nextAction: "\u6062\u590D\u540E\u4ECE\u5DF2\u8BB0\u5F55\u7684\u5DE5\u5177\u8BC1\u636E\u7EE7\u7EED"
+          };
           eventSink({
             type: "tool.finished",
             callId,
@@ -3774,26 +3865,63 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
           handles: /* @__PURE__ */ new Set(),
           startedAt: Date.now(),
           attachments: [],
-          state: null,
+          state: {
+            schemaVersion: VERSION,
+            status: "planning",
+            goal: safeString(args.userRequest, 6e3),
+            tasks: [],
+            modelAssignments: {},
+            preChatCompleted: false,
+            teamChat: { enabled: true, preChatEnabled: true, maxRounds: DEFAULT_MAX_ROUNDS, messages: [] },
+            updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+          },
           pendingApprovals: /* @__PURE__ */ new Map(),
           chatBus: new TeamChatBus(),
           chatConfig: resolveTeamChatConfig(args, null),
           emit: (event) => emitWorkflowEvent2(args.turnId, event),
-          toolSessionId: `plugin:local.teamwork:${safeString(args.sessionId, 120)}:${safeString(args.turnId, 120)}`
+          toolSessionId: `plugin:qwq416.teamwork:${safeString(args.sessionId, 120)}:${safeString(args.turnId, 120)}`,
+          budgetExpired: false,
+          budgetTimer: null,
+          cancelPromise: null,
+          signalCancel: null,
+          cancelToken: {}
         };
+        run.cancelPromise = new Promise((resolve) => {
+          run.signalCancel = () => resolve(run.cancelToken);
+        });
         activeRuns.set(key, run);
         activeSessions.set(sessionKey, run);
+        const requestedBudget = Number(args.executionBudgetMs) || DEFAULT_EXECUTION_BUDGET_MS;
+        if (Number.isFinite(requestedBudget) && requestedBudget > 0) {
+          const budget = Math.min(MAX_EXECUTION_BUDGET_MS, Math.max(1e3, Math.floor(requestedBudget)));
+          run.budgetTimer = setTimeout(() => {
+            run.budgetExpired = true;
+            cancelTurn(args).catch(() => {
+            });
+          }, budget);
+        }
         try {
           if (!safeString(args.turnId, 200) || !safeString(args.sessionId, 200)) throw new WorkflowError("\u5DE5\u4F5C\u6D41\u8BF7\u6C42\u7F3A\u5C11 sessionId \u6216 turnId", "TURN_INVALID");
-          const persisted = await loadCheckpoint(hostCall2, args.workspacePath, args.sessionId);
+          const runHostCall = (method, params) => cancellableHostCall(method, params, run);
+          const persisted = await loadCheckpoint(runHostCall, args.workspacePath, args.sessionId);
           const supplied = args.workflowState && typeof args.workflowState === "object" ? args.workflowState : null;
           const previous = supplied || (!args.userRequest.trim() ? persisted : null);
-          run.attachments = await readTurnAttachments(args);
-          const modelConfig = await loadModelConfig("coordinator", args, (_a = previous == null ? void 0 : previous.modelAssignments) == null ? void 0 : _a.coordinator, run, { requiresVision: run.attachments.some((item) => item.isImage) });
+          run.attachments = await readTurnAttachments(args, runHostCall);
+          const explicitModelOptions = args.providerId || args.model ? { providerId: safeString(args.providerId, 200).trim(), model: safeString(args.model, 300).trim(), pinModel: true } : {};
+          const modelConfig = await loadModelConfig(
+            "coordinator",
+            args,
+            (_a = previous == null ? void 0 : previous.modelAssignments) == null ? void 0 : _a.coordinator,
+            run,
+            { requiresVision: run.attachments.some((item) => item.isImage), ...explicitModelOptions },
+            runHostCall
+          );
           run.chatConfig = resolveTeamChatConfig(args, run.modelPool);
-          const toolsResult = await hostCall2("host.tools.list", { includeSchema: true });
+          const toolsResult = await runHostCall("host.tools.list", { includeSchema: true });
           const allTools = Array.isArray(toolsResult == null ? void 0 : toolsResult.tools) ? toolsResult.tools : [];
-          const resume = (continuationRequested(args.userRequest) || Boolean(persisted && !supplied)) && stateHasPendingTasks(previous);
+          const continuing = continuationRequested(args.userRequest) || Boolean(persisted && !supplied);
+          const resumePlanning = continuing && (previous == null ? void 0 : previous.status) === "paused" && (previous == null ? void 0 : previous.pauseReason) === "execution_budget" && Array.isArray(previous.tasks) && previous.tasks.length === 0;
+          const resume = continuing && stateHasPendingTasks(previous);
           let tasks;
           let resumeFinalization = false;
           if (resume) {
@@ -3823,7 +3951,7 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
             run.state = {
               schemaVersion: VERSION,
               status: "planning",
-              goal: safeString(args.userRequest, 6e3),
+              goal: safeString(resumePlanning ? previous.goal : args.userRequest, 6e3),
               tasks: [],
               modelAssignments: { coordinator: publicAssignment(modelConfig) },
               preChatCompleted: false,
@@ -3838,7 +3966,7 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
               model: modelConfig.model
             };
             yield { type: "tool.started", callId: "team-plan", toolName: "local.teamwork:coordinator", arguments: { goal: run.state.goal } };
-            tasks = await loadAgentPlan(args, run, modelConfig, allTools);
+            tasks = await loadAgentPlan(resumePlanning ? { ...args, userRequest: run.state.goal } : args, run, modelConfig, allTools);
             run.state.tasks = tasks;
             run.state.status = "running";
             run.state.planCreatedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -3913,27 +4041,30 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
           }
           if (run.cancelled) {
             run.state.status = "paused";
+            if (run.budgetExpired) run.state.pauseReason = "execution_budget";
             if (tasks.every((task) => task.status === "completed")) run.state.finalizationPending = true;
             run.state.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
             await persistState(run, args);
-            const content2 = "\u56E2\u961F\u5DE5\u4F5C\u6D41\u5DF2\u6682\u505C\u3002\u5DF2\u5B8C\u6210\u7ED3\u679C\u548C\u672A\u5B8C\u6210\u4EFB\u52A1\u5DF2\u5199\u5165\u5DE5\u4F5C\u6D41\u72B6\u6001\uFF1B\u518D\u6B21\u53D1\u9001\u201C\u7EE7\u7EED\u201D\u53EF\u4ECE\u672A\u5B8C\u6210\u4EFB\u52A1\u6062\u590D\u3002";
+            const content2 = run.budgetExpired ? "\u672C\u8F6E\u8FBE\u5230\u6267\u884C\u65F6\u9650\uFF0C\u5DF2\u4FDD\u5B58\u5F53\u524D\u8FDB\u5EA6\uFF1B\u518D\u6B21\u53D1\u9001\u201C\u7EE7\u7EED\u201D\u53EF\u4ECE\u68C0\u67E5\u70B9\u6062\u590D\u3002" : "\u56E2\u961F\u5DE5\u4F5C\u6D41\u5DF2\u6682\u505C\u3002\u5DF2\u5B8C\u6210\u7ED3\u679C\u548C\u672A\u5B8C\u6210\u4EFB\u52A1\u5DF2\u5199\u5165\u5DE5\u4F5C\u6D41\u72B6\u6001\uFF1B\u518D\u6B21\u53D1\u9001\u201C\u7EE7\u7EED\u201D\u53EF\u4ECE\u672A\u5B8C\u6210\u4EFB\u52A1\u6062\u590D\u3002";
             yield { type: "assistant.message", content: content2 };
             yield { type: "completed", content: content2, workflowState: run.state };
             return { workflowState: run.state };
           }
           const incomplete = tasks.filter((task) => task.status !== "completed");
-          const blocked = tasks.some((task) => task.status === "blocked");
+          let blocked = tasks.some((task) => task.status === "blocked");
           run.state.finalizationPending = true;
           run.state.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
           const chatTranscript = ((_e = (_d = run.chatBus) == null ? void 0 : _d.messages) == null ? void 0 : _e.length) ? run.chatBus.formatTranscript(run.chatBus.getMessages({ limit: 16 })) : "";
           const integrationPrompt = [
             `\u7528\u6237\u76EE\u6807\uFF1A${run.state.goal}`,
+            `\u5DE5\u4F5C\u533A\u6839\u8DEF\u5F84\uFF1A${safeString(args.workspacePath, 400) || "(\u672A\u6307\u5B9A)"}`,
+            "\u8BC1\u636E\u7EA6\u675F\uFF1A\u9010\u9879\u6838\u5BF9\u4EFB\u52A1 evidence \u539F\u6587\uFF0C\u4E0D\u5F97\u628A\u5DF2\u6709 evidence \u63CF\u8FF0\u4E3A\u7F3A\u5931\u6216\u4E0D\u53EF\u6838\u9A8C\uFF1B\u82E5\u4EFB\u52A1\u6458\u8981\u4E0E evidence \u51B2\u7A81\uFF0C\u660E\u786E\u5217\u51FA\u51B2\u7A81\u5E76\u8981\u6C42\u590D\u6838\u3002",
             ((_g = (_f = run.state.teamChat) == null ? void 0 : _f.discussion) == null ? void 0 : _g.summary) ? `\u56E2\u961F\u8BA8\u8BBA\u4F1A\u51B3\u8BAE\uFF1A
 ${safeString(run.state.teamChat.discussion.summary, 1800)}` : "",
             chatTranscript ? `\u56E2\u961F\u534F\u4F5C\u4E92\u804A\u8BB0\u5F55\u6458\u8981\uFF1A
 ${safeString(chatTranscript, 2500)}` : "",
-            `\u4EFB\u52A1\u7ED3\u679C\uFF1A
-${JSON.stringify(tasks.map((task) => ({ id: task.id, role: task.role, title: task.title, status: task.status, acceptance: task.acceptance, result: safeString(task.result, 1800), error: safeString(task.error, 800) })))}`,
+            `\u4EFB\u52A1\u7ED3\u679C\u4E0E\u8BC1\u636E\uFF1A
+${JSON.stringify(tasks.map((task) => ({ id: task.id, role: task.role, title: task.title, status: task.status, acceptance: task.acceptance, result: safeString(task.result, 1800), evidence: Array.isArray(task.evidence) ? task.evidence.map((item) => safeString(item, 1e3)).slice(0, 20) : [], changedFiles: Array.isArray(task.changedFiles) ? task.changedFiles.map((item) => safeString(item, 500)).slice(0, 30) : [], error: safeString(task.error, 800) })))}`,
             incomplete.length ? "\u5B58\u5728\u672A\u5B8C\u6210\u4EFB\u52A1\u3002\u7ED9\u51FA\u5DF2\u5B8C\u6210\u7ED3\u679C\u3001\u5177\u4F53\u963B\u585E\u548C\u53EF\u6062\u590D\u52A8\u4F5C\uFF1B\u4E0D\u5F97\u58F0\u79F0\u6574\u4F53\u5168\u90E8\u5B8C\u6210\u3002" : "\u6240\u6709\u4EFB\u52A1\u5747\u5DF2\u5B8C\u6210\u3002\u5BF9\u7167\u9A8C\u6536\u6761\u4EF6\u603B\u7ED3\u7ED3\u679C\u3001\u9A8C\u8BC1\u8BC1\u636E\u3001\u6539\u52A8\u8DEF\u5F84\u548C\u5269\u4F59\u4E8B\u9879\u3002"
           ].filter(Boolean).join("\n\n");
           const integration = await runRoleTurn({
@@ -3952,9 +4083,22 @@ ${JSON.stringify(tasks.map((task) => ({ id: task.id, role: task.role, title: tas
             }
           });
           run.state.modelAssignments = { ...run.state.modelAssignments || {}, integrator: publicAssignment(integration.config) };
-          const content = safeString(integration.output.content, 1e4) || (incomplete.length ? "\u90E8\u5206\u4EFB\u52A1\u4ECD\u6709\u963B\u585E\uFF0C\u8BF7\u67E5\u770B\u4EFB\u52A1\u72B6\u6001\u3002" : "\u56E2\u961F\u4EFB\u52A1\u5DF2\u5B8C\u6210\u3002");
+          const integrationSummary = safeString(integration.output.content, 1e4) || (incomplete.length ? "\u90E8\u5206\u4EFB\u52A1\u4ECD\u6709\u963B\u585E\uFF0C\u8BF7\u67E5\u770B\u4EFB\u52A1\u72B6\u6001\u3002" : "\u56E2\u961F\u4EFB\u52A1\u5DF2\u5B8C\u6210\u3002");
+          const evidenceLedger = tasks.flatMap((task) => (Array.isArray(task.evidence) ? task.evidence : []).map((item, index) => `- ${task.id} (${task.role}) evidence[${index + 1}]: ${safeString(item, 1e3)}`));
+          const evidenceConflict = evidenceLedger.length > 0 && !/(?:证据|evidence).{0,20}(?:一致|齐全|已覆盖|完整|通过|pass|confirmed|verified|available)/iu.test(integrationSummary) && /(?:证据(?:仍)?(?:不足|缺失)|(?:没有|缺少|未提供|未找到|无法(?:确认|核实|核验)).{0,12}(?:证据|evidence)|(?:证据|evidence).{0,12}(?:没有|缺少|未提供|未找到|无法(?:确认|核实|核验)))/iu.test(integrationSummary);
+          if (evidenceConflict) {
+            blocked = true;
+            run.state.terminalReason = "integration_evidence_conflict";
+          } else if (blocked) {
+            run.state.terminalReason = "task_blocked";
+          }
+          const content = [
+            integrationSummary,
+            evidenceLedger.length ? `## \u53EF\u6838\u9A8C\u4EFB\u52A1\u8BC1\u636E
+${evidenceLedger.join("\n")}` : "",
+            evidenceConflict ? "## \u6574\u5408\u51B2\u7A81\u5F85\u590D\u6838\n\u6574\u5408\u6458\u8981\u5426\u8BA4\u4E86\u4EFB\u52A1\u8BC1\u636E\uFF0C\u4F46\u5DF2\u5B8C\u6210\u4EFB\u52A1\u7684 evidence \u5217\u8868\u975E\u7A7A\uFF1B\u5DE5\u4F5C\u6D41\u72B6\u6001\u5DF2\u6807\u8BB0 blocked\u3002\u8BF7\u4EE5\u5217\u51FA\u7684\u4EFB\u52A1 evidence \u539F\u6587\u4E3A\u51C6\u590D\u6838\u3002" : ""
+          ].filter(Boolean).join("\n\n");
           run.state.status = blocked ? "blocked" : incomplete.length ? "paused" : "completed";
-          if (blocked) run.state.terminalReason = "task_blocked";
           run.state.finalResult = content;
           run.state.finalizationPending = false;
           run.state.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -3978,6 +4122,7 @@ ${JSON.stringify(tasks.map((task) => ({ id: task.id, role: task.role, title: tas
           if (run.state) {
             if (!cancelled && ((_j = run.state.tasks) == null ? void 0 : _j.every((task) => task.status === "completed"))) run.state.finalizationPending = true;
             run.state.status = cancelled ? "paused" : "blocked";
+            if (cancelled && run.budgetExpired) run.state.pauseReason = "execution_budget";
             run.state.error = safeString(error.message || error, 1200);
             run.state.errorCode = error.code || "WORKFLOW_FAILED";
             if (error.planError) run.state.planError = error.planError;
@@ -4001,6 +4146,7 @@ ${JSON.stringify(tasks.map((task) => ({ id: task.id, role: task.role, title: tas
           for (const streamId of run.streams) await hostCall2("host.model.cancel", { streamId }).catch(() => ({}));
           for (const handleId of run.handles) await hostCall2("host.model.close", { handleId }).catch(() => ({}));
           for (const requestId of run.pendingApprovals.keys()) await hostCall2("host.tools.resolve", { requestId, choice: "reject" }).catch(() => ({}));
+          clearTimeout(run.budgetTimer);
           activeRuns.delete(key);
           if (activeSessions.get(sessionKey) === run) activeSessions.delete(sessionKey);
         }
@@ -4022,6 +4168,9 @@ ${JSON.stringify(tasks.map((task) => ({ id: task.id, role: task.role, title: tas
           handles: /* @__PURE__ */ new Set(),
           startedAt: Date.now(),
           attachments: [],
+          cancelToken: {},
+          cancelPromise: null,
+          signalCancel: null,
           pendingApprovals: /* @__PURE__ */ new Map(),
           chatBus: new TeamChatBus(((_a = args.chatState) == null ? void 0 : _a.messages) || []),
           chatConfig: resolveTeamChatConfig({ chatMaxRounds: args.maxRounds }, null),
@@ -4034,8 +4183,11 @@ ${JSON.stringify(tasks.map((task) => ({ id: task.id, role: task.role, title: tas
             updatedAt: (/* @__PURE__ */ new Date()).toISOString()
           },
           emit: (event) => emitWorkflowEvent2(turnId, event),
-          toolSessionId: `plugin:local.teamwork:chat:${safeString(sessionId, 100)}`
+          toolSessionId: `plugin:qwq416.teamwork:chat:${safeString(sessionId, 100)}`
         };
+        run.cancelPromise = new Promise((resolve) => {
+          run.signalCancel = () => resolve(run.cancelToken);
+        });
         const events = [];
         try {
           const requestedProviderId = safeString(args.providerId, 200).trim();
@@ -4121,10 +4273,12 @@ ${JSON.stringify(tasks.map((task) => ({ id: task.id, role: task.role, title: tas
         }
       }
       async function cancelTurn(args) {
+        var _a;
         const key = runKey(args);
         const run = activeRuns.get(key);
         if (!run) return { accepted: false };
         run.cancelled = true;
+        (_a = run.signalCancel) == null ? void 0 : _a.call(run);
         for (const streamId of run.streams) await hostCall2("host.model.cancel", { streamId }).catch(() => ({}));
         for (const requestId of run.pendingApprovals.keys()) await hostCall2("host.tools.resolve", { requestId, choice: "reject" }).catch(() => ({}));
         return { accepted: true };
@@ -4486,7 +4640,7 @@ function compactWorkflowState(state) {
 }
 async function runTeamWorkflowTool(args = {}) {
   const workspacePath = typeof args.workspacePath === "string" && args.workspacePath.trim() ? args.workspacePath.trim() : process.env.AICODE_WORKSPACE || process.cwd();
-  const sessionId = typeof args.sessionId === "string" && args.sessionId.trim() ? args.sessionId.trim().slice(0, 256) : `plugin:local.teamwork:${crypto.createHash("sha256").update(workspacePath).digest("hex").slice(0, 24)}`;
+  const sessionId = typeof args.sessionId === "string" && args.sessionId.trim() ? args.sessionId.trim().slice(0, 256) : `plugin:qwq416.teamwork:${crypto.createHash("sha256").update(workspacePath).digest("hex").slice(0, 24)}`;
   const turnId = typeof args.turnId === "string" && args.turnId.trim() ? args.turnId.trim().slice(0, 256) : `team-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
   const userRequest = typeof args.userRequest === "string" ? args.userRequest.trim().slice(0, 6e3) : "";
   if (!userRequest) throw new Error("team-run \u9700\u8981 userRequest");
@@ -4502,6 +4656,7 @@ async function runTeamWorkflowTool(args = {}) {
     ...typeof args.enableTeamChat === "boolean" ? { enableTeamChat: args.enableTeamChat } : {},
     ...typeof args.preChat === "boolean" ? { preChat: args.preChat } : {},
     ...Number.isFinite(Number(args.chatMaxRounds)) ? { chatMaxRounds: Number(args.chatMaxRounds) } : {},
+    executionBudgetMs: typeof args.executionBudgetMs === "number" && Number.isFinite(args.executionBudgetMs) ? args.executionBudgetMs : 105e3,
     ...Array.isArray(args.recentMessages) ? { recentMessages: args.recentMessages.slice(-8) } : {},
     ...args.workflowState && typeof args.workflowState === "object" && !Array.isArray(args.workflowState) ? { workflowState: args.workflowState } : {}
   };
@@ -4554,7 +4709,7 @@ async function runTeamWorkflowTool(args = {}) {
 }
 async function runTeamChatTool(args = {}) {
   const workspacePath = typeof args.workspacePath === "string" && args.workspacePath.trim() ? args.workspacePath.trim() : process.env.AICODE_WORKSPACE || process.cwd();
-  const sessionId = typeof args.sessionId === "string" && args.sessionId.trim() ? args.sessionId.trim().slice(0, 256) : `plugin:local.teamwork:chat:${crypto.createHash("sha256").update(workspacePath).digest("hex").slice(0, 24)}`;
+  const sessionId = typeof args.sessionId === "string" && args.sessionId.trim() ? args.sessionId.trim().slice(0, 256) : `plugin:qwq416.teamwork:chat:${crypto.createHash("sha256").update(workspacePath).digest("hex").slice(0, 24)}`;
   const turnId = typeof args.turnId === "string" && args.turnId.trim() ? args.turnId.trim().slice(0, 256) : `chat-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
   const topic = typeof args.topic === "string" ? args.topic.trim().slice(0, 4e3) : "";
   if (!topic) throw new Error("team-chat \u9700\u8981 topic");

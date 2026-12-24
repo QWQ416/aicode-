@@ -49,6 +49,11 @@
       "minimum": 2,
       "maximum": 24
     },
+    "executionBudgetMs": {
+      "type": "integer",
+      "minimum": 1000,
+      "maximum": 110000
+    },
     "recentMessages": {
       "type": "array",
       "maxItems": 8,

@@ -20,7 +20,9 @@ fs.writeFileSync(path.join(dataDir, 'model-pool.json'), JSON.stringify(pool));
 let handlers;
 const streams = new Map();
 let streamNumber = 0;
+let toolCallUsed = false;
 const hostCalls = [];
+const toolSessionIds = [];
 const originalLoad = Module._load;
 Module._load = function(request, parent, isMain) {
   if (request === '@jieapi/plugin-sdk') return {
@@ -41,19 +43,29 @@ Module._load = function(request, parent, isMain) {
         let content;
         if (role === 'coordinator') content = JSON.stringify({tasks: [{id: 'research', role: 'researcher', title: 'Research', instruction: 'Research fixture', dependsOn: [], writeScope: [], acceptance: 'Evidence recorded'}]});
         else if (role === 'integrator') content = 'In-process team completed.';
-        else content = JSON.stringify({outcome: 'pass', summary: `${role} completed`, evidence: ['fixture evidence'], changedFiles: [], nextAction: ''});
+        else if (role === 'researcher' && !toolCallUsed) {
+          toolCallUsed = true;
+          streams.set(id, {content: '', toolCalls: [{id: `call-${id}`, name: 'readFile', arguments: {path: 'plugin.json'}}], done: false});
+          return {streamId: id};
+        } else content = JSON.stringify({outcome: 'pass', summary: `${role} completed`, evidence: ['fixture evidence'], changedFiles: [], nextAction: ''});
         streams.set(id, {content, done: false});
         return {streamId: id};
       }
       if (method === 'host.model.read') {
         const stream = streams.get(args.streamId);
         if (!stream) throw new Error('missing stream');
-        if (stream.done) return {done: true, status: 'success', final: {content: stream.content, usage: {input: 1, output: 1}}};
+        if (stream.done) return {done: true, status: 'success', final: {content: stream.content, toolCalls: stream.toolCalls, usage: {input: 1, output: 1}}};
         stream.done = true;
-        return {done: true, status: 'success', final: {content: stream.content, usage: {input: 1, output: 1}}};
+        return {done: true, status: 'success', final: {content: stream.content, toolCalls: stream.toolCalls, usage: {input: 1, output: 1}}};
       }
       if (method === 'host.model.close' || method === 'host.model.cancel') return {ok: true};
-      if (method === 'host.tools.execute') return {status: 'success', data: {ok: true}};
+      if (method === 'host.tools.execute') {
+        toolSessionIds.push(args.sessionId);
+        if (!String(args.sessionId || '').startsWith('plugin:qwq416.teamwork:')) {
+          throw Object.assign(new Error('sessionId is outside the plugin namespace'), {code: 'HOST_NAMESPACE'});
+        }
+        return {status: 'success', data: {ok: true}};
+      }
       if (method === 'host.fs.read') return null;
       if (method === 'host.fs.mkdir' || method === 'host.fs.write') return {ok: true};
       if (method === 'host.tools.pending') return {approval: null};
@@ -66,12 +78,15 @@ require('../src/main.cjs');
 
 (async () => {
   assert.equal(typeof handlers['tools.teamRun'], 'function');
-  const result = await handlers['tools.teamRun']({userRequest: 'Run the fixture team', workspacePath: __dirname});
+  const result = await handlers['tools.teamRun']({userRequest: 'Run the fixture team', workspacePath: __dirname, enableTeamChat: false, preChat: false});
   assert.equal(result.execution, 'in-process');
   assert.equal(result.subagents, 0);
   assert.equal(result.workflowId, 'local.teamwork:team');
   assert.notEqual(result.status, 'blocked');
+  assert.equal(result.status, 'completed');
   assert(hostCalls.includes('host.model.create'));
   assert.equal(hostCalls.includes('host.task'), false);
-  console.log('PASS team-run executes workflow in-process with subagents=0');
+  assert.equal(toolSessionIds.length, 1);
+  assert(toolSessionIds[0].startsWith('plugin:qwq416.teamwork:'));
+  console.log('PASS team-run uses the manifest plugin namespace for host tool calls');
 })().catch(error => { console.error(error.stack || error); process.exitCode = 1; });

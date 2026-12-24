@@ -159,7 +159,9 @@ async function main() {
     const workflow = await invoke('tools.teamRun', {userRequest: '只读检查测试配置文件', workspacePath: dataDir, mode: 'plan', preChat: false, enableTeamChat: false});
     assert.equal(workflow.ok, true, JSON.stringify(workflow));
     assert.equal(workflow.status, 'completed');
-    assert.equal(workflow.content, 'INTEGRATED_FIXTURE');
+    assert.match(workflow.content, /^INTEGRATED_FIXTURE/);
+    assert.match(workflow.content, /可核验任务证据/);
+    assert.match(workflow.content, /fixture read result/);
     assert(hostRequests.includes('host.tools.list'));
     assert(hostRequests.includes('host.tools.execute'));
     assert.equal(handles.size, 0);
