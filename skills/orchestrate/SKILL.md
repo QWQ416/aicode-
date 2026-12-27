@@ -1,19 +1,19 @@
 ---
 name: orchestrate
-description: 当用户要求多个智能体协作、复杂任务拆分或跨轮继续时使用；通过 local.teamwork 的 team-run 工具在插件进程内编排角色任务。
+description: 当用户要求多个智能体协作、复杂任务拆分或自动分段协调时使用；通过 qwq416.teamwork 的 team-run 工具在插件进程内编排角色任务。
 ---
 
 # 智能体团队协作
 
 ## 执行约束
 
-主会话调用 `plugin__local_teamwork__team_run` 完成整轮团队编排。插件内部负责 coordinator、researcher、implementer、validator、reviewer、integrator、diagnostician、handoff、retrospective 角色的模型分配、任务图、批次、检查点和整合。
+主会话调用 `plugin__qwq416_teamwork__team-run` 完成整轮团队编排。插件内部负责 coordinator、researcher、implementer、validator、reviewer、integrator、diagnostician、handoff、retrospective 角色的模型分配、任务图、批次、检查点和整合。
 
-不要使用宿主 `task` 工具，不要注册或派发 `local.teamwork:<id>` 子代理。角色是插件进程内的工作单元，执行结果通过 `team-run` 返回。
+不要使用宿主 `task` 工具，不要注册或派发 `qwq416.teamwork:<id>` 子代理。角色是插件进程内的工作单元，执行结果通过 `team-run` 返回。
 
 ## 任务状态
 
-`pending → ready → in_progress → review → completed`。缺依赖、证据或环境时进入 `blocked`，恢复时通过 `workflowState` 继续同一轮。
+`pending → ready → in_progress → review → completed`。缺依赖、证据或环境时进入 `blocked`，停止调度并报告阻塞原因。
 
 ## 调度规则
 
@@ -24,6 +24,6 @@ description: 当用户要求多个智能体协作、复杂任务拆分或跨轮�
 - 验证、诊断、审查、整合在插件进程中独立执行。
 - 故障切换由模型池处理，返回结果包含主模型、候选列表和失败模型。
 
-## 续跑
+## 自动分段协调
 
-将上一轮 `team-run` 返回的 `workflowState` 原样传回，`userRequest` 使用“继续”。已完成任务跳过，未完成任务从检查点恢复。
+原生工作流默认不设总时限。`tools.teamRun` 分片超时时返回 `nextCall`（参数对象）。仅当本次返回有效的 `nextCall` 且用户未停止、工作流未阻塞也未到终态时，主智能体在同一对话中直接用该对象作为完整参数调用 `plugin__qwq416_teamwork__team-run`，不等待用户消息。逐次检查最新结果；用户取消、阻塞、到达终态或无 `nextCall` 时立即停止。

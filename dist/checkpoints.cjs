@@ -285,7 +285,8 @@ async function nativeLoadCheckpoint(root, sessionId) {
   }
   const markdownIndex = await nativeRead(path.join(root, 'index.md'));
   const match = markdownIndex?.match(/checkpoint:\s*(.+)/);
-  if (match) {
+  const prefix = safeId(sessionId) + '-';
+  if (match && path.dirname(match[1].trim()) === path.join(root, 'checkpoints') && path.basename(match[1].trim()).startsWith(prefix)) {
     const markdownPath = match[1].trim();
     try {
       const state = extractMarkdownState(await nativeRead(markdownPath));
@@ -294,7 +295,7 @@ async function nativeLoadCheckpoint(root, sessionId) {
   }
   const checkpointDirectory = path.join(root, 'checkpoints');
   try {
-    const names = (await fs.readdir(checkpointDirectory)).filter(name => name.endsWith('.md')).sort().reverse();
+    const names = (await fs.readdir(checkpointDirectory)).filter(name => name.startsWith(prefix) && name.endsWith('.md')).sort().reverse();
     for (const name of names) {
       const state = extractMarkdownState(await nativeRead(path.join(checkpointDirectory, name)));
       if (state) return state;

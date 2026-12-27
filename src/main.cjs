@@ -56,7 +56,7 @@ function compactWorkflowState(state) {
     teamChat: state.teamChat ? {
       enabled: state.teamChat.enabled !== false,
       preChatEnabled: state.teamChat.preChatEnabled !== false,
-      maxRounds: state.teamChat.maxRounds || 8,
+      maxRounds: state.teamChat.maxRounds ?? 8,
       discussion: state.teamChat.discussion || null,
       messageCount: Array.isArray(state.teamChat.messages) ? state.teamChat.messages.length : 0
     } : null,
@@ -94,8 +94,16 @@ async function runTeamWorkflowTool(args = {}) {
     executionBudgetMs: typeof args.executionBudgetMs === 'number' && Number.isFinite(args.executionBudgetMs)
       ? args.executionBudgetMs : 105000,
     ...(Array.isArray(args.recentMessages) ? { recentMessages: args.recentMessages.slice(-8) } : {}),
-    ...(args.workflowState && typeof args.workflowState === 'object' && !Array.isArray(args.workflowState)
-      ? { workflowState: args.workflowState } : {})
+    ...(args.relayTurnId ? {relayTurnId: args.relayTurnId} : {}),
+    ...(args.relayProgress ? {relayProgress: args.relayProgress} : {}),
+    ...(Number.isInteger(args.relayStalls) ? {relayStalls: args.relayStalls} : {}),
+    ...(args.relayChat === true ? {relayChat: true} : {}),
+    ...(args.relayProgress ? {relayProgress: args.relayProgress} : {}),
+    ...(Number.isInteger(args.relayStalls) ? {relayStalls: args.relayStalls} : {}),
+    ...(args.relayChat === true ? {relayChat: true} : {}),
+    ...(args.relayProgress ? {relayProgress: args.relayProgress} : {}),
+    ...(Number.isInteger(args.relayStalls) ? {relayStalls: args.relayStalls} : {}),
+    ...(args.relayChat === true ? {relayChat: true} : {})
   };
   const events = [];
   let latestAssistant = '';
@@ -119,7 +127,7 @@ async function runTeamWorkflowTool(args = {}) {
   } catch (error) {
     return {
       ok: false,
-      workflowId: 'local.teamwork:team',
+      workflowId: 'qwq416.teamwork:team',
       execution: 'in-process',
       subagents: 0,
       error: String(error?.message || error),
@@ -129,11 +137,27 @@ async function runTeamWorkflowTool(args = {}) {
   }
   const state = finalEvent?.workflowState || failedEvent?.workflowState || null;
   const status = state?.status || (failedEvent ? 'failed' : 'completed');
+  if (status === 'paused' && state.pauseReason === 'execution_budget') {
+    const progress = [state.tasks.length, state.tasks.filter(t => t.status === 'completed').length,
+      state.teamChat?.discussionState?.round || state.teamChat?.discussion?.rounds || 0, !!state.preChatCompleted, !!state.finalizationPending].join(':');
+    const stalls = args.relayProgress === progress ? (Number(args.relayStalls) || 0) + 1 : 0;
+    const base = { workflowId: 'qwq416.teamwork:team', execution: 'in-process', subagents: 0, summary: compactWorkflowState(state) };
+    if (!state.checkpoint?.persisted || stalls >= 2) {
+      const error = stalls >= 2 ? '连续两段没有进展，已停止重复调度。' : '检查点写入失败，已停止分段调度。';
+      return {...base, ok: false, status: 'blocked', error, content: error, code: stalls >= 2 ? 'RELAY_STALLED' : 'CHECKPOINT_FAILED'};
+    }
+    const {turnId: previousTurn, ...next} = request;
+    return {...base, ok: true, status: 'running', content: '任务尚未完成，主智能体请立即以 nextCall 参数调用 team-run。',
+      nextCall: {...next, executionBudgetMs: Number.isFinite(Number(next.executionBudgetMs))
+        ? Math.min(110000, Math.max(1000, Math.floor(Number(next.executionBudgetMs)))) : 105000,
+        relayTurnId: previousTurn, relayProgress: progress, relayStalls: stalls,
+        relayChat: args.relayChat || false}};
+  }
   const blocked = status === 'blocked' || status === 'failed';
   const error = state?.error || failedEvent?.message || '';
   return {
     ok: !blocked,
-    workflowId: 'local.teamwork:team',
+    workflowId: 'qwq416.teamwork:team',
     execution: 'in-process',
     subagents: 0,
     status,
@@ -163,12 +187,13 @@ async function runTeamChatTool(args = {}) {
       topic,
       workspacePath,
       sessionId,
-      turnId
+      turnId,
+      executionBudgetMs: typeof args.executionBudgetMs === 'number' ? Math.min(110000, Math.max(1000, args.executionBudgetMs)) : 105000
     });
   } catch (error) {
     return {
       ok: false,
-      workflowId: 'local.teamwork:team-chat',
+      workflowId: 'qwq416.teamwork:team-chat',
       execution: 'in-process',
       subagents: 0,
       error: String(error?.message || error),

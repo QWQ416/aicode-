@@ -21,6 +21,8 @@ let handlers;
 const streams = new Map();
 let streamNumber = 0;
 let toolCallUsed = false;
+let hangOnce = false;
+const files = new Map();
 const hostCalls = [];
 const toolSessionIds = [];
 const originalLoad = Module._load;
@@ -37,6 +39,7 @@ Module._load = function(request, parent, isMain) {
       ]};
       if (method === 'host.model.create') return {handle: {id: `h-${Date.now()}-${Math.random()}`}};
       if (method === 'host.model.start') {
+        if (hangOnce) { hangOnce = false; return new Promise(() => {}); }
         const prompt = String(args.systemPrompt || '');
         const role = (prompt.match(/团队工作流中的 ([a-z]+)/) || [])[1] || 'researcher';
         const id = `s-${++streamNumber}`;
@@ -66,7 +69,8 @@ Module._load = function(request, parent, isMain) {
         }
         return {status: 'success', data: {ok: true}};
       }
-      if (method === 'host.fs.read') return null;
+      if (method === 'host.fs.read') return files.has(args.path) ? {content:files.get(args.path)} : null;
+      if (method === 'host.fs.write') files.set(args.path, args.content);
       if (method === 'host.fs.mkdir' || method === 'host.fs.write') return {ok: true};
       if (method === 'host.tools.pending') return {approval: null};
       throw Object.assign(new Error(`unexpected host call ${method}`), {code: 'TEST_UNEXPECTED_HOST_CALL'});
@@ -81,7 +85,7 @@ require('../src/main.cjs');
   const result = await handlers['tools.teamRun']({userRequest: 'Run the fixture team', workspacePath: __dirname, enableTeamChat: false, preChat: false});
   assert.equal(result.execution, 'in-process');
   assert.equal(result.subagents, 0);
-  assert.equal(result.workflowId, 'local.teamwork:team');
+  assert.equal(result.workflowId, 'qwq416.teamwork:team');
   assert.notEqual(result.status, 'blocked');
   assert.equal(result.status, 'completed');
   assert(hostCalls.includes('host.model.create'));
@@ -89,4 +93,28 @@ require('../src/main.cjs');
   assert.equal(toolSessionIds.length, 1);
   assert(toolSessionIds[0].startsWith('plugin:qwq416.teamwork:'));
   console.log('PASS team-run uses the manifest plugin namespace for host tool calls');
+  hangOnce = true;
+  const slice = await handlers['tools.teamRun']({userRequest:'D26', workspacePath:__dirname, sessionId:'relay26', executionBudgetMs:1000, preChat:false, enableTeamChat:false});
+  assert.equal(slice.status, 'running', JSON.stringify(slice));
+  assert.equal(slice.nextCall.userRequest, 'D26');
+  assert.equal(slice.nextCall.executionBudgetMs, 1000);
+  const finish = await handlers['tools.teamRun'](slice.nextCall);
+  assert.equal(finish.status,'completed', JSON.stringify(finish));
+  assert.ok(finish.workflowState.finalResult);
+  assert.equal(finish.nextCall,undefined);
+  const stale = await handlers['tools.teamRun'](slice.nextCall);
+  assert.equal(stale.status,'blocked');
+  console.log('PASS team-run relay to final result and stale replay blocked');
 })().catch(error => { console.error(error.stack || error); process.exitCode = 1; });
+
+const manifest = require('../plugin.json');
+const prefix = 'plugin__' + manifest.id.replace('.', '_') + '__';
+const tools = manifest.contributes.tools.map(tool => prefix + tool.id);
+for (const skill of manifest.contributes.skills) {
+  const text = fs.readFileSync(path.join(__dirname, '..', skill.file), 'utf8');
+  const refs = text.match(/plugin__[\w-]+/g) || [];
+  for (const ref of refs) assert.ok(tools.includes(ref), skill.id + ': ' + ref);
+  if (['workflow', 'dispatch', 'orchestrate', 'discuss'].includes(skill.id)) {
+    assert.ok(refs.includes(prefix + (skill.id === 'discuss' ? 'team-chat' : 'team-run')), skill.id);
+  }
+}
