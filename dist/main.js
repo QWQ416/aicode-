@@ -1794,7 +1794,8 @@ var require_checkpoints = __commonJS({
       }
       const markdownIndex2 = await nativeRead(path.join(root, "index.md"));
       const match = markdownIndex2 == null ? void 0 : markdownIndex2.match(/checkpoint:\s*(.+)/);
-      if (match) {
+      const prefix = safeId(sessionId) + "-";
+      if (match && path.dirname(match[1].trim()) === path.join(root, "checkpoints") && path.basename(match[1].trim()).startsWith(prefix)) {
         const markdownPath = match[1].trim();
         try {
           const state = extractMarkdownState(await nativeRead(markdownPath));
@@ -1804,7 +1805,7 @@ var require_checkpoints = __commonJS({
       }
       const checkpointDirectory = path.join(root, "checkpoints");
       try {
-        const names = (await fs.readdir(checkpointDirectory)).filter((name) => name.endsWith(".md")).sort().reverse();
+        const names = (await fs.readdir(checkpointDirectory)).filter((name) => name.startsWith(prefix) && name.endsWith(".md")).sort().reverse();
         for (const name of names) {
           const state = extractMarkdownState(await nativeRead(path.join(checkpointDirectory, name)));
           if (state) return state;
@@ -1859,13 +1860,13 @@ var require_group_chat = __commonJS({
     var crypto2 = require("crypto");
     var DEFAULT_MAX_ROUNDS = 8;
     var MIN_MAX_ROUNDS = 2;
-    var MAX_MAX_ROUNDS = 24;
+    var MAX_MAX_ROUNDS = 1e4;
     var DEFAULT_MAX_TOTAL_TOKENS = 48e3;
     var DEFAULT_MAX_PING_PONG = 3;
     var DEFAULT_MAX_STALE_ROUNDS = 4;
     var DEFAULT_MAX_AGENT_TURNS = 5;
     var MAX_CHAT_MESSAGES = 60;
-    var MAX_MESSAGE_CONTENT = 1800;
+    var MAX_MESSAGE_CONTENT = 12e3;
     var VALID_INTENTS = /* @__PURE__ */ new Set([
       "PROPOSE",
       "REVISE",
@@ -1882,7 +1883,9 @@ var require_group_chat = __commonJS({
     function clampMaxRounds(value, fallback = DEFAULT_MAX_ROUNDS) {
       const num = Number(value);
       if (!Number.isFinite(num)) return fallback;
-      return Math.max(MIN_MAX_ROUNDS, Math.min(MAX_MAX_ROUNDS, Math.floor(num)));
+      const rounds = Math.floor(num);
+      if (rounds === 0) return 0;
+      return Math.max(MIN_MAX_ROUNDS, Math.min(MAX_MAX_ROUNDS, rounds));
     }
     function normalizeRecipients(to, fallback = ["ALL"]) {
       const list = Array.isArray(to) ? to : typeof to === "string" && to.trim() ? [to] : [];
@@ -2005,7 +2008,7 @@ var require_group_chat = __commonJS({
         }
         return messages.map((m) => {
           const roundTag = m.round > 0 ? `Round ${m.round} | v${m.proposalVersion}` : m.taskId ? `Task ${m.taskId}` : "TeamChat";
-          return `[${m.id} | ${roundTag} | ${m.from} -> ${m.to.join(",")} | ${m.intent}]: ${m.content}`;
+          return `[${m.id} | ${roundTag} | ${m.from} -> ${normalizeRecipients(m.to).join(",")} | ${m.intent}]: ${m.content}`;
         }).join("\n");
       }
       toJSON() {
@@ -2015,14 +2018,17 @@ var require_group_chat = __commonJS({
     var CircuitBreaker = class {
       constructor(options = {}) {
         this.maxRounds = clampMaxRounds(options.maxRounds, DEFAULT_MAX_ROUNDS);
-        this.maxTotalTokens = Math.max(1e3, Math.floor(Number(options.maxTotalTokens) || DEFAULT_MAX_TOTAL_TOKENS));
+        this.maxTotalTokens = Number.isFinite(Number(options.maxTotalTokens)) && Number(options.maxTotalTokens) > 0 ? Math.max(1e3, Math.floor(Number(options.maxTotalTokens))) : Infinity;
         this.maxPingPong = Math.max(2, Math.floor(Number(options.maxPingPong) || DEFAULT_MAX_PING_PONG));
         this.maxStaleRounds = Math.max(2, Math.floor(Number(options.maxStaleRounds) || DEFAULT_MAX_STALE_ROUNDS));
-        this.maxAgentTurns = Math.max(2, Math.floor(Number(options.maxAgentTurns) || DEFAULT_MAX_AGENT_TURNS));
+        const maxAgentTurns = options.maxAgentTurns === void 0 && Number(options.maxRounds) === 0 ? 0 : Number(options.maxAgentTurns);
+        this.maxAgentTurns = maxAgentTurns === 0 ? Infinity : Math.max(2, Math.floor(maxAgentTurns || DEFAULT_MAX_AGENT_TURNS));
+        this.unlimitedRounds = this.maxRounds === 0;
         this.staleCounter = 0;
         this.lastVersion = 0;
         this.fallbackStreak = 0;
         this.seenHashes = /* @__PURE__ */ new Set();
+        this.seenHashQueue = [];
         this.agentTurnCounts = /* @__PURE__ */ new Map();
       }
       _hashContent(from, content) {
@@ -2052,7 +2058,7 @@ var require_group_chat = __commonJS({
             reason: "\u8FDE\u7EED\u591A\u8F6E\u672A\u8FD4\u56DE\u6807\u51C6\u7FA4\u804A\u534F\u8BAE\uFF0C\u5DF2\u63D0\u524D\u6536\u655B\u8BA8\u8BBA\u4F1A"
           };
         }
-        if (state.round >= this.maxRounds) {
+        if (this.maxRounds > 0 && state.round >= this.maxRounds) {
           return {
             tripped: true,
             action: "FORCE_FINALIZE",
@@ -2075,7 +2081,11 @@ var require_group_chat = __commonJS({
           };
         }
         this.seenHashes.add(msgHash);
-        if (latestMsg.from !== state.coordinator && this.agentTurnCounts.get(latestMsg.from) > this.maxAgentTurns) {
+        this.seenHashQueue.push(msgHash);
+        if (this.seenHashQueue.length > MAX_CHAT_MESSAGES) {
+          this.seenHashes.delete(this.seenHashQueue.shift());
+        }
+        if (!this.unlimitedRounds && this.maxAgentTurns !== Infinity && latestMsg.from !== state.coordinator && this.agentTurnCounts.get(latestMsg.from) > this.maxAgentTurns) {
           return {
             tripped: true,
             action: "INJECT_COORDINATOR",
@@ -2127,7 +2137,9 @@ var require_group_chat = __commonJS({
         this.onMessage = onMessage;
         this.onCheckpoint = onCheckpoint;
         this.limits = { ...limits, maxRounds: clampMaxRounds(limits.maxRounds, DEFAULT_MAX_ROUNDS) };
-        this.breaker = new CircuitBreaker(this.limits);
+        const breakerLimits = { ...this.limits };
+        if (this.limits.maxRounds === 0 && limits.maxAgentTurns === void 0) breakerLimits.maxAgentTurns = 0;
+        this.breaker = new CircuitBreaker(breakerLimits);
       }
       createInitialState(topic, restoredState = null) {
         if (restoredState && typeof restoredState === "object") {
@@ -2141,10 +2153,11 @@ var require_group_chat = __commonJS({
             totalTokens: Math.max(0, Math.floor(Number(restoredState.totalTokens) || 0)),
             status: "RUNNING",
             stopReason: "",
-            messages: Array.isArray(restoredState.messages) ? restoredState.messages.slice(-MAX_CHAT_MESSAGES) : [],
+            messages: Array.isArray(restoredState.messages) ? new TeamChatBus(restoredState.messages).toJSON().slice(-MAX_CHAT_MESSAGES) : [],
             speakerQueue: Array.isArray(restoredState.speakerQueue) && restoredState.speakerQueue.length ? [...restoredState.speakerQueue] : [this.coordinator],
             agreedAgents: new Set(Array.isArray(restoredState.agreedAgents) ? restoredState.agreedAgents : []),
-            finalResult: safeText(restoredState.finalResult, 5e3)
+            finalResult: safeText(restoredState.finalResult, 5e3),
+            pendingNotice: safeText(restoredState.pendingNotice, 2e3)
           };
         }
         return {
@@ -2160,7 +2173,8 @@ var require_group_chat = __commonJS({
           messages: [],
           speakerQueue: [this.coordinator],
           agreedAgents: /* @__PURE__ */ new Set(),
-          finalResult: ""
+          finalResult: "",
+          pendingNotice: ""
         };
       }
       buildAgentPrompt(state, currentAgentId, systemNotice = "") {
@@ -2173,7 +2187,7 @@ ${state.topic}`,
           `# \u53C2\u4F1A\u89D2\u8272
 ${this.participants.join(", ")}\uFF08\u4F60\u5F53\u524D\u8EAB\u4EFD\uFF1A**${currentAgentId}**\uFF0C\u4E3B\u6301\u4EBA/\u4EF2\u88C1\u8005\uFF1A${this.coordinator}\uFF09`,
           `# \u5F53\u524D\u4F1A\u8BAE\u72B6\u6001
-\u8F6E\u6B21: ${state.round}/${this.limits.maxRounds} | \u5F53\u524D\u65B9\u6848\u7248\u672C: v${state.proposalVersion} | \u5DF2\u7B7E\u5B57\u540C\u610F\u5F53\u524D\u7248\u672C: ${agreedList}`,
+\u8F6E\u6B21: ${state.round}/${this.limits.maxRounds > 0 ? this.limits.maxRounds : "\u4E0D\u9650"} | \u5F53\u524D\u65B9\u6848\u7248\u672C: v${state.proposalVersion} | \u5DF2\u7B7E\u5B57\u540C\u610F\u5F53\u524D\u7248\u672C: ${agreedList}`,
           systemNotice ? `# \u8C03\u5EA6\u7CFB\u7EDF\u63D0\u793A
 ${systemNotice}` : "",
           `# \u5386\u53F2\u5BF9\u8BDD\u8BB0\u5F55
@@ -2241,6 +2255,16 @@ ${transcript}`,
         }
       }
       _serializeState(state) {
+        let finalResult = state.finalResult;
+        if (state.status === "PAUSED") {
+          finalResult = `\u7FA4\u804A\u5206\u6BB5\u6682\u505C\uFF1B\u5DF2\u4FDD\u7559\u7B2C ${state.round} \u8F6E\u72B6\u6001\u3002
+${state.messages.slice(-4).map((m) => `[${m.from}] ${m.content}`).join("\n")}`.slice(0, 5e3);
+        }
+        if (state.status === "FORCED_STOP") {
+          const missing = state.participants.filter((id) => !state.messages.some((m) => m.from === id));
+          if (missing.length) finalResult = `\u8BA8\u8BBA\u672A\u5B8C\u6210\uFF0C\u5C1A\u672A\u53D1\u8A00\uFF1A${missing.join("\u3001")}\u3002
+${finalResult || ""}`;
+        }
         return {
           topic: state.topic,
           coordinator: state.coordinator,
@@ -2254,7 +2278,8 @@ ${transcript}`,
           messages: state.messages.slice(-MAX_CHAT_MESSAGES),
           speakerQueue: [...state.speakerQueue],
           agreedAgents: [...state.agreedAgents],
-          finalResult: state.finalResult
+          finalResult,
+          pendingNotice: safeText(state.pendingNotice, 2e3)
         };
       }
       async _emitCheckpoint(state) {
@@ -2263,8 +2288,9 @@ ${transcript}`,
         }
       }
       async run(topic, { restoredState = null, shouldAbort = null } = {}) {
+        var _a;
         const state = this.createInitialState(topic, restoredState);
-        let pendingNotice = "";
+        let pendingNotice = state.pendingNotice || "";
         while (state.status === "RUNNING") {
           if (typeof shouldAbort === "function" && shouldAbort()) {
             state.status = "PAUSED";
@@ -2272,9 +2298,11 @@ ${transcript}`,
             await this._emitCheckpoint(state);
             break;
           }
-          if (state.round >= this.limits.maxRounds || state.totalTokens >= this.breaker.maxTotalTokens) {
+          const remaining = this.breaker.maxTotalTokens - state.totalTokens;
+          const estimate = this.limits.estimateBudget === false || this.limits.maxTotalTokens == null || !Number.isFinite(this.breaker.maxTotalTokens) ? 0 : Number((_a = state.messages[state.messages.length - 1]) == null ? void 0 : _a.tokenUsage) || 0;
+          if (this.limits.maxRounds > 0 && state.round >= this.limits.maxRounds || remaining <= 0 || estimate > remaining) {
             state.status = "FORCED_STOP";
-            state.stopReason = state.round >= this.limits.maxRounds ? `\u8FBE\u5230\u7FA4\u804A\u6700\u5927\u8F6E\u6B21\u4E0A\u9650 (${this.limits.maxRounds})` : `\u8FBE\u5230 Token \u9884\u7B97\u4E0A\u9650 (${this.breaker.maxTotalTokens})`;
+            state.stopReason = this.limits.maxRounds > 0 && state.round >= this.limits.maxRounds ? `\u8FBE\u5230\u7FA4\u804A\u6700\u5927\u8F6E\u6B21\u4E0A\u9650 (${this.limits.maxRounds})` : remaining <= 0 ? `\u8FBE\u5230 Token \u9884\u7B97\u4E0A\u9650 (${this.breaker.maxTotalTokens})` : `\u5269\u4F59 ${remaining} Token\uFF0C\u6309\u4E0A\u4E00\u8F6E\u4F30\u7B97\u4E0B\u4E00\u8F6E\u9700\u8981 ${estimate} Token\uFF0C\u63D0\u524D\u505C\u6B62`;
             state.finalResult = state.finalResult || state.messages.slice(-4).map((m) => `[${m.from}] ${m.content}`).join("\n").slice(0, 3e3);
             await this._emitCheckpoint(state);
             break;
@@ -2285,20 +2313,42 @@ ${transcript}`,
           if (state.round > 0 && unheard.length) {
             nextAgentId = state.speakerQueue.find((id) => unheard.includes(id)) || unheard[0];
           }
-          const finalizing = state.round === this.limits.maxRounds - 1 && nextAgentId === this.coordinator && unheard.length === 0;
+          const finalizing = this.limits.maxRounds > 0 && state.round === this.limits.maxRounds - 1 && nextAgentId === this.coordinator && unheard.length === 0;
           const queuedIndex = state.speakerQueue.indexOf(nextAgentId);
           if (queuedIndex >= 0) state.speakerQueue.splice(queuedIndex, 1);
           state.round += 1;
           const notice = finalizing ? `\u8FD9\u662F\u8F6E\u6B21\u9884\u7B97\u5185\u7684\u6700\u540E\u4E00\u6B21\u53D1\u8A00\u3002\u8BF7\u4EE5 FINALIZE \u6C47\u603B\u5DF2\u5F62\u6210\u7684\u7ED3\u8BBA\u3001\u672A\u51B3\u5206\u6B67\u548C\u672A\u53D1\u8A00\u89D2\u8272\uFF1B\u4E0D\u628A\u672A\u7B7E\u5B57\u6216\u672A\u5BA1\u67E5\u90E8\u5206\u8BF4\u6210\u5168\u5458\u5171\u8BC6\u3002` : pendingNotice;
           const prompt = this.buildAgentPrompt(state, nextAgentId, notice);
+          state.pendingNotice = notice;
           pendingNotice = "";
-          const response = await this.invokeAgent({
-            agentId: nextAgentId,
-            prompt,
-            round: state.round,
-            state: this._serializeState(state),
-            finalizing
-          });
+          state.speakerQueue.unshift(nextAgentId);
+          await this._emitCheckpoint(state);
+          let response;
+          try {
+            response = await this.invokeAgent({
+              agentId: nextAgentId,
+              prompt,
+              round: state.round,
+              state: this._serializeState(state),
+              finalizing
+            });
+          } catch (error) {
+            if (typeof shouldAbort === "function" && shouldAbort()) {
+              const pending = state.speakerQueue.indexOf(nextAgentId);
+              if (pending >= 0) state.speakerQueue.splice(pending, 1);
+              state.round = Math.max(0, state.round - 1);
+              state.speakerQueue.unshift(nextAgentId);
+              state.status = "PAUSED";
+              state.stopReason = "\u6267\u884C\u5206\u7247\u7ED3\u675F\uFF1B\u5F53\u524D\u53D1\u8A00\u89D2\u8272\u548C\u5DF2\u5B8C\u6210\u8BA8\u8BBA\u5DF2\u4FDD\u5B58";
+              state.finalResult = this._serializeState(state).finalResult;
+              await this._emitCheckpoint(state);
+              break;
+            }
+            throw error;
+          }
+          const reserved = state.speakerQueue.indexOf(nextAgentId);
+          if (reserved >= 0) state.speakerQueue.splice(reserved, 1);
+          state.pendingNotice = "";
           const parsed = parseAgentChatMessage((response == null ? void 0 : response.text) || "", nextAgentId);
           const tokens = Math.max(0, Math.floor(Number(response == null ? void 0 : response.tokens) || 0));
           state.totalTokens += tokens;
@@ -2336,6 +2386,13 @@ ${transcript}`,
             state.status = "CONSENSUS";
             state.stopReason = "\u534F\u8C03\u8005\u5DF2\u786E\u8BA4\u56E2\u961F\u5171\u8BC6\u5E76\u8F93\u51FA\u4F1A\u8BAE\u51B3\u8BAE";
             state.finalResult = posted.content;
+            await this._emitCheckpoint(state);
+            break;
+          }
+          if (state.totalTokens >= this.breaker.maxTotalTokens) {
+            state.status = "FORCED_STOP";
+            state.stopReason = `\u8FBE\u5230 Token \u9884\u7B97\u4E0A\u9650 (${state.totalTokens}/${this.breaker.maxTotalTokens})`;
+            state.finalResult = finalizing ? posted.content : state.messages.slice(-4).map((m) => `[${m.from}] ${m.content}`).join("\n").slice(0, 3e3);
             await this._emitCheckpoint(state);
             break;
           }
@@ -2860,6 +2917,30 @@ ${item.text.slice(0, 12e3)}` : `${item.name} (${item.mimeType}, ${item.size} byt
         '\u53EA\u6267\u884C\u8BE5\u4EFB\u52A1\u8FB9\u754C\u5185\u7684\u5DE5\u4F5C\u3002\u901A\u8FC7\u5BBF\u4E3B\u5DE5\u5177\u6267\u884C\u6587\u4EF6\u6216\u547D\u4EE4\u64CD\u4F5C\uFF1B\u4E0D\u8981\u58F0\u79F0\u672A\u5B9E\u9645\u6267\u884C\u7684\u64CD\u4F5C\u5DF2\u5B8C\u6210\u3002\u6700\u540E\u4E25\u683C\u8FD4\u56DE JSON\uFF1A{"outcome":"pass|blocked","summary":"...","evidence":["\u547D\u4EE4\u3001\u8F93\u51FA\u3001\u8DEF\u5F84\u6216\u6765\u6E90"],"changedFiles":["\u5DE5\u4F5C\u533A\u76F8\u5BF9\u8DEF\u5F84"],"nextAction":"..."}\u3002\u53EA\u6709\u9A8C\u6536\u6761\u4EF6\u5DF2\u7531\u53EF\u89C2\u5BDF\u8BC1\u636E\u6EE1\u8DB3\u65F6 outcome \u624D\u586B pass\uFF1B\u6761\u4EF6\u672A\u6EE1\u8DB3\u3001\u6D4B\u8BD5\u5931\u8D25\u6216\u8BC1\u636E\u4E0D\u8DB3\u65F6\u586B blocked\u3002\u6CA1\u6709\u53D8\u66F4\u65F6 changedFiles \u586B\u7A7A\u6570\u7EC4\u3002'
       ].filter(Boolean).join("\n\n");
     }
+    function compactChatRelayState(state) {
+      var _a, _b;
+      return {
+        topic: safeString(state == null ? void 0 : state.topic, 4e3),
+        coordinator: safeString(state == null ? void 0 : state.coordinator, 48) || "coordinator",
+        participants: Array.isArray(state == null ? void 0 : state.participants) ? state.participants.slice(0, 9) : [],
+        round: Math.max(0, Math.floor(Number(state == null ? void 0 : state.round) || 0)),
+        proposalVersion: Math.max(0, Math.floor(Number(state == null ? void 0 : state.proposalVersion) || 0)),
+        lastProposer: safeString(state == null ? void 0 : state.lastProposer, 48) || null,
+        totalTokens: Math.max(0, Math.floor(Number(state == null ? void 0 : state.totalTokens) || 0)),
+        status: safeString(state == null ? void 0 : state.status, 32),
+        stopReason: safeString(state == null ? void 0 : state.stopReason, 500),
+        messageCount: Array.isArray(state == null ? void 0 : state.messages) ? state.messages.length : 0,
+        lastMessageId: safeString((_b = (_a = state == null ? void 0 : state.messages) == null ? void 0 : _a.at(-1)) == null ? void 0 : _b.id, 32),
+        speakerQueue: Array.isArray(state == null ? void 0 : state.speakerQueue) ? state.speakerQueue.slice(0, 12) : [],
+        agreedAgents: Array.isArray(state == null ? void 0 : state.agreedAgents) ? state.agreedAgents.slice(0, 9) : [],
+        finalResult: safeString(state == null ? void 0 : state.finalResult, 500),
+        pendingNotice: safeString(state == null ? void 0 : state.pendingNotice, 500)
+      };
+    }
+    function chatRelayCheckpointed(run, args) {
+      var _a;
+      return Boolean(args.workspacePath && ((_a = run.state.checkpoint) == null ? void 0 : _a.persisted));
+    }
     function compactResult(value) {
       const text = typeof value === "string" ? value : JSON.stringify(value);
       return safeString(text || "", MAX_TASK_RESULT);
@@ -2996,18 +3077,53 @@ ${item.text.slice(0, 12e3)}` : `${item.name} (${item.mimeType}, ${item.size} byt
         await updateModelPool(run, (pool) => modelPool.markSuccess(pool, assignment));
       }
       async function runRoleTurn(options) {
-        var _a;
-        let previous = options.previousAssignment || null;
+        var _a, _b, _c;
+        let previous = options.previousAssignment && typeof options.previousAssignment === "object" ? { ...options.previousAssignment, failedModels: [] } : null;
         let switches = 0;
         let lastModelError = null;
+        let cooldownRetries = 0;
         while (true) {
           let config;
           try {
             const requestedProviderId = safeString(options.args.providerId, 200).trim();
             const requestedModel = safeString(options.args.model, 300).trim();
-            const modelOptions = requestedProviderId || requestedModel ? { ...options.modelOptions || {}, ...requestedProviderId ? { providerId: requestedProviderId } : {}, ...requestedModel ? { model: requestedModel } : {}, pinModel: true, requiresTools: false } : options.modelOptions || {};
+            const baseModelOptions = {
+              ...options.modelOptions || {},
+              ...options.relayExcludedModel ? { excludeModels: [options.relayExcludedModel] } : {}
+            };
+            const modelOptions = options.userPinnedModel && (requestedProviderId || requestedModel) ? { ...baseModelOptions, ...requestedProviderId ? { providerId: requestedProviderId } : {}, ...requestedModel ? { model: requestedModel } : {}, pinModel: true, requiresTools: false } : baseModelOptions;
             config = await loadModelConfig(options.role, options.args, previous, options.run, modelOptions);
           } catch (error) {
+            if ((error == null ? void 0 : error.code) === "MODEL_POOL_EMPTY" && !options.userPinnedModel && cooldownRetries < 3) {
+              const now = Date.now();
+              const cooldowns = (((_a = options.run.modelPool) == null ? void 0 : _a.modelPool) || []).filter((entry) => {
+                var _a2, _b2;
+                return entry.enabled && entry.cooldownUntil > now && (!entry.roles.length || entry.roles.includes(options.role)) && (!((_a2 = options.modelOptions) == null ? void 0 : _a2.requiresTools) || entry.supportsTools) && (!((_b2 = options.modelOptions) == null ? void 0 : _b2.requiresVision) || entry.supportsVision) && (!safeString(options.args.providerId, 200).trim() || entry.providerId === safeString(options.args.providerId, 200).trim()) && (!safeString(options.args.model, 300).trim() || entry.model === safeString(options.args.model, 300).trim());
+              });
+              if (cooldowns.length) {
+                const waitMs = Math.max(50, Math.min(...cooldowns.map((entry) => entry.cooldownUntil)) - now + 25);
+                const remainingBudget = options.run.budgetDeadline ? options.run.budgetDeadline - Date.now() - 250 : Infinity;
+                if (waitMs > remainingBudget) {
+                  await options.run.cancelPromise;
+                  throw new WorkflowError("\u56E2\u961F\u5DE5\u4F5C\u6D41\u5DF2\u53D6\u6D88", "WORKFLOW_CANCELLED");
+                }
+                const waited = await Promise.race([
+                  new Promise((resolve) => setTimeout(() => resolve(false), waitMs)),
+                  options.run.cancelPromise
+                ]);
+                if (waited === options.run.cancelToken || options.run.cancelled) throw new WorkflowError("\u56E2\u961F\u5DE5\u4F5C\u6D41\u5DF2\u53D6\u6D88", "WORKFLOW_CANCELLED");
+                cooldownRetries += 1;
+                switches = 0;
+                previous = previous ? { ...previous, failedModels: [] } : null;
+                (_b = options.onProgress) == null ? void 0 : _b.call(options, {
+                  type: "tool.progress",
+                  callId: `model-cooldown-${options.role}`,
+                  toolName: "qwq416.teamwork:model-router",
+                  chunk: `${options.role} \u7684\u5019\u9009\u6A21\u578B\u5904\u4E8E\u51B7\u5374\u671F\uFF0C\u7B49\u5F85 ${waitMs}ms \u540E\u91CD\u65B0\u9009\u62E9\u3002`
+                });
+                continue;
+              }
+            }
             if (["MODEL_POOL_EMPTY", "MODEL_SELECTION_UNAVAILABLE"].includes(error == null ? void 0 : error.code) && lastModelError) throw lastModelError;
             throw error;
           }
@@ -3027,12 +3143,12 @@ ${item.text.slice(0, 12e3)}` : `${item.name} (${item.mimeType}, ${item.size} byt
             previous = { ...config, failedModels: [...failedModels] };
             if (options.task) options.task.modelAssignment = publicAssignment(previous);
             if (options.onAssignment) await options.onAssignment(options.task ? options.task.modelAssignment : publicAssignment(previous));
-            if (config.pinModel || !config.pool || switches >= config.pool.maxModelSwitches || config.pool.fallbackEnabled === false) throw error;
+            if (options.userPinnedModel || !config.pool || switches >= config.pool.maxModelSwitches || config.pool.fallbackEnabled === false) throw error;
             switches += 1;
-            (_a = options.onProgress) == null ? void 0 : _a.call(options, {
+            (_c = options.onProgress) == null ? void 0 : _c.call(options, {
               type: "tool.progress",
               callId: `model-switch-${options.messageId || options.role}`,
-              toolName: "local.teamwork:model-router",
+              toolName: "qwq416.teamwork:model-router",
               chunk: `${options.role} \u5F53\u524D\u6A21\u578B\u8C03\u7528\u5931\u8D25\uFF0C\u5207\u6362\u5230\u6A21\u578B\u6C60\u5185\u7684\u4E0B\u4E00\u5019\u9009\uFF08${switches}/${config.pool.maxModelSwitches}\uFF09\u3002`
             });
           }
@@ -3051,14 +3167,14 @@ ${item.text.slice(0, 12e3)}` : `${item.name} (${item.mimeType}, ${item.size} byt
         };
       }
       function syncTeamChatToState(run) {
-        var _a, _b, _c;
+        var _a, _b, _c, _d;
         if (!run.state || !run.chatBus) return;
         const existing = run.state.teamChat && typeof run.state.teamChat === "object" ? run.state.teamChat : {};
         run.state.teamChat = {
           ...existing,
           enabled: ((_a = run.chatConfig) == null ? void 0 : _a.teamChatEnabled) !== false,
           preChatEnabled: ((_b = run.chatConfig) == null ? void 0 : _b.preChatEnabled) !== false,
-          maxRounds: ((_c = run.chatConfig) == null ? void 0 : _c.chatMaxRounds) || DEFAULT_MAX_ROUNDS,
+          maxRounds: (_d = (_c = run.chatConfig) == null ? void 0 : _c.chatMaxRounds) != null ? _d : DEFAULT_MAX_ROUNDS,
           messages: run.chatBus.toJSON()
         };
       }
@@ -3496,7 +3612,7 @@ ${recentTranscript}`,
               if (toolError) throw toolError;
               const failed = (result == null ? void 0 : result.status) && result.status !== "success";
               const toolOutput = failed ? { error: result.message || result.code || result.status, code: result.code } : result == null ? void 0 : result.data;
-              if (!failed && ["readFile", "search", "list", "websearch", "webfetch"].includes(toolName)) {
+              if (!failed && task && ["readFile", "search", "list", "websearch", "webfetch"].includes(toolName)) {
                 task.toolEvidence = Array.isArray(task.toolEvidence) ? task.toolEvidence : [];
                 task.toolEvidence.push(compactToolObservation(toolName, argsObject, toolOutput));
                 if (task.toolEvidence.length > 12) task.toolEvidence.shift();
@@ -3540,6 +3656,7 @@ ${recentTranscript}`,
               prompt,
               args,
               run,
+              userPinnedModel: Boolean(args.providerId || args.model),
               previousAssignment: previous,
               modelOptions: { requiresVision: run.attachments.some((item) => item.isImage) },
               tools: availableToolsForRole("coordinator", allTools),
@@ -3555,6 +3672,7 @@ ${recentTranscript}`,
             const parsed = parseJsonObject(routed.output.content);
             return ensureQualityGates(validateTaskGraph(parsed.tasks));
           } catch (error) {
+            if (run.cancelled || (error == null ? void 0 : error.code) === "WORKFLOW_CANCELLED") throw error;
             lastError = error;
             run.state.planError = { attempt: attempt + 1, code: error.code || "PLAN_INVALID", message: safeString(error.message || error, 1200) };
             await persistState(run, args).catch(() => {
@@ -3567,13 +3685,13 @@ ${recentTranscript}`,
         });
       }
       async function* runPreTaskDiscussion(tasks, args, run, allTools) {
-        var _a, _b;
+        var _a, _b, _c, _d;
         const participants = ["coordinator", ...new Set(tasks.map((task) => task.role).filter((role) => ROLE_NAMES.has(role)))];
         if (participants.length < 2) {
           run.state.preChatCompleted = true;
-          return;
+          return true;
         }
-        const maxRounds = ((_a = run.chatConfig) == null ? void 0 : _a.chatMaxRounds) || DEFAULT_MAX_ROUNDS;
+        const maxRounds = (_b = (_a = run.chatConfig) == null ? void 0 : _a.chatMaxRounds) != null ? _b : DEFAULT_MAX_ROUNDS;
         const topic = [
           `\u7528\u6237\u76EE\u6807\uFF1A${run.state.goal}`,
           `\u5DF2\u89C4\u5212\u4EFB\u52A1\u6E05\u5355\uFF1A
@@ -3583,7 +3701,7 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
         yield {
           type: "tool.started",
           callId: "team-discussion",
-          toolName: "local.teamwork:team-chat",
+          toolName: "qwq416.teamwork:team-chat",
           arguments: { participants, maxRounds }
         };
         const queue = [];
@@ -3605,15 +3723,16 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
           bus: run.chatBus,
           limits: {
             maxRounds,
-            maxTotalTokens: DEFAULT_MAX_TOTAL_TOKENS
+            estimateBudget: false
           },
           invokeAgent: async ({ agentId, prompt, round }) => {
-            var _a2, _b2, _c;
+            var _a2, _b2, _c2;
             const routed = await runRoleTurn({
               role: agentId,
               prompt,
               args,
               run,
+              userPinnedModel: Boolean(args.providerId || args.model),
               previousAssignment: (_a2 = run.state.modelAssignments) == null ? void 0 : _a2[agentId],
               modelOptions: { requiresVision: run.attachments.some((item) => item.isImage) },
               tools: [],
@@ -3626,7 +3745,7 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
             run.state.modelAssignments = { ...run.state.modelAssignments || {}, [agentId]: assignment };
             const usage = ((_b2 = routed.output) == null ? void 0 : _b2.usage) || {};
             return {
-              text: ((_c = routed.output) == null ? void 0 : _c.content) || "",
+              text: ((_c2 = routed.output) == null ? void 0 : _c2.content) || "",
               tokens: (Number(usage.input) || 0) + (Number(usage.output) || 0)
             };
           },
@@ -3645,6 +3764,7 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
               enabled: ((_a2 = run.chatConfig) == null ? void 0 : _a2.teamChatEnabled) !== false,
               preChatEnabled: true,
               maxRounds,
+              discussionState: chatState,
               discussion: {
                 status: chatState.status,
                 rounds: chatState.round,
@@ -3701,12 +3821,34 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
         }
         await worker;
         if (fatalError) throw fatalError;
+        if ((chatResult == null ? void 0 : chatResult.status) !== "CONSENSUS") {
+          run.state.preChatCompleted = false;
+          run.state.teamChat = {
+            ...run.state.teamChat || {},
+            enabled: ((_c = run.chatConfig) == null ? void 0 : _c.teamChatEnabled) !== false,
+            preChatEnabled: true,
+            maxRounds,
+            discussionState: chatResult,
+            discussion: {
+              status: (chatResult == null ? void 0 : chatResult.status) || "FORCED_STOP",
+              rounds: (chatResult == null ? void 0 : chatResult.round) || 0,
+              proposalVersion: (chatResult == null ? void 0 : chatResult.proposalVersion) || 0,
+              stopReason: (chatResult == null ? void 0 : chatResult.stopReason) || "",
+              participants,
+              summary: safeString(chatResult == null ? void 0 : chatResult.finalResult, 2500)
+            },
+            messages: run.chatBus.toJSON()
+          };
+          await persistState(run, args);
+          return false;
+        }
         run.state.preChatCompleted = true;
         run.state.teamChat = {
           ...run.state.teamChat || {},
-          enabled: ((_b = run.chatConfig) == null ? void 0 : _b.teamChatEnabled) !== false,
+          enabled: ((_d = run.chatConfig) == null ? void 0 : _d.teamChatEnabled) !== false,
           preChatEnabled: true,
           maxRounds,
+          discussionState: null,
           discussion: {
             status: (chatResult == null ? void 0 : chatResult.status) || "CONSENSUS",
             rounds: (chatResult == null ? void 0 : chatResult.round) || 0,
@@ -3721,16 +3863,17 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
         yield {
           type: "tool.finished",
           callId: "team-discussion",
-          toolName: "local.teamwork:team-chat",
+          toolName: "qwq416.teamwork:team-chat",
           status: "success",
           result: safeString((chatResult == null ? void 0 : chatResult.finalResult) || (chatResult == null ? void 0 : chatResult.stopReason) || "\u56E2\u961F\u8BA8\u8BBA\u4F1A\u5DF2\u5B8C\u6210", 1600)
         };
+        return true;
       }
       async function executeTask(task, state, args, run, modelConfig, allTools, resultSink, eventSink) {
         var _a, _b, _c, _d;
         const startedAt = Date.now();
         const callId = `task-${task.id}`;
-        eventSink({ type: "tool.started", callId, toolName: `local.teamwork:${task.role}`, arguments: { taskId: task.id, title: task.title } });
+        eventSink({ type: "tool.started", callId, toolName: `qwq416.teamwork:${task.role}`, arguments: { taskId: task.id, title: task.title } });
         try {
           ensureRunActive(run);
           task.attempt += 1;
@@ -3747,6 +3890,7 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
             prompt,
             args,
             run,
+            userPinnedModel: Boolean(args.providerId || args.model),
             previousAssignment: task.modelAssignment || ((_d = state.modelAssignments) == null ? void 0 : _d[task.role]) || null,
             modelOptions: { requiresVision: run.attachments.some((item) => item.isImage) },
             tools: roleTools,
@@ -3757,7 +3901,8 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
               state.modelAssignments = { ...state.modelAssignments || {}, [task.role]: assignment };
               await persistState(run, args);
             },
-            onProgress: (event) => eventSink({ ...event, toolName: event.toolName || `local.teamwork:${task.role}` })
+            relayExcludedModel: task.relayExcludedModel,
+            onProgress: (event) => eventSink({ ...event, toolName: event.toolName || `qwq416.teamwork:${task.role}` })
           });
           task.modelAssignment = publicAssignment(routed.config);
           state.modelAssignments = { ...state.modelAssignments || {}, [task.role]: task.modelAssignment };
@@ -3787,7 +3932,7 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
           eventSink({
             type: "tool.finished",
             callId,
-            toolName: `local.teamwork:${task.role}`,
+            toolName: `qwq416.teamwork:${task.role}`,
             status: outcome.outcome === "pass" ? "success" : "error",
             result: safeString(outcome.summary, 1600),
             error: outcome.outcome === "blocked" ? safeString(outcome.nextAction || "\u9A8C\u6536\u672A\u901A\u8FC7", 1e3) : void 0,
@@ -3806,7 +3951,7 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
           eventSink({
             type: "tool.finished",
             callId,
-            toolName: `local.teamwork:${task.role}`,
+            toolName: `qwq416.teamwork:${task.role}`,
             status: "error",
             error: safeString(error.message || error, 1e3),
             durationMs: Date.now() - startedAt
@@ -3853,7 +3998,7 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
         await Promise.all(workers);
       }
       async function* startTurn(args) {
-        var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j;
+        var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n, _o, _p, _q, _r, _s;
         const key = runKey(args);
         const sessionKey = safeString(args.sessionId, 256);
         if (activeRuns.has(key) || activeSessions.has(sessionKey)) throw new WorkflowError("\u8BE5\u4F1A\u8BDD\u5DF2\u6709\u56E2\u961F\u5DE5\u4F5C\u6D41\u5728\u6267\u884C", "WORKFLOW_BUSY");
@@ -3894,6 +4039,7 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
         const requestedBudget = Number(args.executionBudgetMs) || DEFAULT_EXECUTION_BUDGET_MS;
         if (Number.isFinite(requestedBudget) && requestedBudget > 0) {
           const budget = Math.min(MAX_EXECUTION_BUDGET_MS, Math.max(1e3, Math.floor(requestedBudget)));
+          run.budgetDeadline = Date.now() + budget;
           run.budgetTimer = setTimeout(() => {
             run.budgetExpired = true;
             cancelTurn(args).catch(() => {
@@ -3903,15 +4049,27 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
         try {
           if (!safeString(args.turnId, 200) || !safeString(args.sessionId, 200)) throw new WorkflowError("\u5DE5\u4F5C\u6D41\u8BF7\u6C42\u7F3A\u5C11 sessionId \u6216 turnId", "TURN_INVALID");
           const runHostCall = (method, params) => cancellableHostCall(method, params, run);
-          const persisted = await loadCheckpoint(runHostCall, args.workspacePath, args.sessionId);
-          const supplied = args.workflowState && typeof args.workflowState === "object" ? args.workflowState : null;
-          const previous = supplied || (!args.userRequest.trim() ? persisted : null);
+          const resumeCommand = /^(?:继续|继续做|接着做|接着|恢复|续跑|resume|continue|keep going)[。.!！]?$/i;
+          const control = resumeCommand.test(args.userRequest.trim());
+          const continuing = Boolean(args.relayTurnId);
+          const previous = continuing ? await loadCheckpoint(runHostCall, args.workspacePath, args.sessionId) : null;
+          const goal = typeof (previous == null ? void 0 : previous.goal) === "string" ? previous.goal.trim() : "";
+          const resumePlanning = continuing && (previous == null ? void 0 : previous.status) === "paused" && (previous == null ? void 0 : previous.pauseReason) === "execution_budget" && Array.isArray(previous.tasks) && previous.tasks.length === 0;
+          const resume = continuing && stateHasPendingTasks(previous);
+          const resumeDiscussion = resumePlanning && ((_b = (_a = previous == null ? void 0 : previous.teamChat) == null ? void 0 : _a.discussionState) == null ? void 0 : _b.status) === "PAUSED";
+          if (control && !continuing || continuing && (!goal || goal !== args.userRequest.trim() || (previous == null ? void 0 : previous.sessionId) !== args.sessionId || (previous == null ? void 0 : previous.turnId) !== args.relayTurnId || (previous == null ? void 0 : previous.status) !== "paused" || (previous == null ? void 0 : previous.pauseReason) !== "execution_budget" || !(resumePlanning || resume))) {
+            const content2 = control ? "\u8BF7\u76F4\u63A5\u63CF\u8FF0\u4EFB\u52A1\u76EE\u6807\u3002" : "\u5206\u6BB5\u68C0\u67E5\u70B9\u5DF2\u5931\u6548\u6216\u4E0E\u5F53\u524D\u4EFB\u52A1\u4E0D\u5339\u914D\uFF0C\u5DF2\u505C\u6B62\u8C03\u5EA6\u3002";
+            Object.assign(run.state, { status: "blocked", goal: "", errorCode: "NO_RESUMABLE_TASK", error: content2, nextAction: content2 });
+            yield { type: "assistant.message", content: content2 };
+            yield { type: "completed", content: content2, workflowState: run.state };
+            return { workflowState: run.state };
+          }
           run.attachments = await readTurnAttachments(args, runHostCall);
           const explicitModelOptions = args.providerId || args.model ? { providerId: safeString(args.providerId, 200).trim(), model: safeString(args.model, 300).trim(), pinModel: true } : {};
           const modelConfig = await loadModelConfig(
             "coordinator",
             args,
-            (_a = previous == null ? void 0 : previous.modelAssignments) == null ? void 0 : _a.coordinator,
+            (_c = previous == null ? void 0 : previous.modelAssignments) == null ? void 0 : _c.coordinator,
             run,
             { requiresVision: run.attachments.some((item) => item.isImage), ...explicitModelOptions },
             runHostCall
@@ -3919,14 +4077,24 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
           run.chatConfig = resolveTeamChatConfig(args, run.modelPool);
           const toolsResult = await runHostCall("host.tools.list", { includeSchema: true });
           const allTools = Array.isArray(toolsResult == null ? void 0 : toolsResult.tools) ? toolsResult.tools : [];
-          const continuing = continuationRequested(args.userRequest) || Boolean(persisted && !supplied);
-          const resumePlanning = continuing && (previous == null ? void 0 : previous.status) === "paused" && (previous == null ? void 0 : previous.pauseReason) === "execution_budget" && Array.isArray(previous.tasks) && previous.tasks.length === 0;
-          const resume = continuing && stateHasPendingTasks(previous);
+          if ((resume || resumePlanning) && previous.teamChat) {
+            run.chatConfig = resolveTeamChatConfig({
+              enableTeamChat: (_d = args.enableTeamChat) != null ? _d : previous.teamChat.enabled,
+              preChat: (_e = args.preChat) != null ? _e : previous.teamChat.preChatEnabled,
+              chatMaxRounds: (_f = args.chatMaxRounds) != null ? _f : previous.teamChat.maxRounds
+            }, run.modelPool);
+          }
           let tasks;
           let resumeFinalization = false;
           if (resume) {
             run.state = JSON.parse(JSON.stringify(previous));
-            run.chatBus = new TeamChatBus(((_b = run.state.teamChat) == null ? void 0 : _b.messages) || []);
+            if (run.state.teamChat) Object.assign(run.state.teamChat, {
+              enabled: run.chatConfig.teamChatEnabled,
+              preChatEnabled: run.chatConfig.preChatEnabled,
+              maxRounds: run.chatConfig.chatMaxRounds
+            });
+            delete run.state.pauseReason;
+            run.chatBus = new TeamChatBus(((_g = run.state.teamChat) == null ? void 0 : _g.messages) || []);
             resumeFinalization = previous.finalizationPending === true;
             tasks = validateTaskGraph(run.state.tasks, true);
             for (const task of tasks) {
@@ -3938,6 +4106,7 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
               task.changedFiles = Array.isArray(old.changedFiles) ? old.changedFiles.map((item) => safeString(item, 500)).slice(0, 30) : [];
               task.nextAction = safeString(old.nextAction, 1e3);
               task.modelAssignment = old.modelAssignment && typeof old.modelAssignment === "object" ? old.modelAssignment : null;
+              task.relayExcludedModel = safeString(old.relayExcludedModel, 500);
               task.error = safeString(old.error, 1200);
             }
             run.state.tasks = tasks;
@@ -3945,7 +4114,7 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
             if (!run.state.modelAssignments.coordinator) run.state.modelAssignments.coordinator = publicAssignment(modelConfig);
             run.state.status = "running";
             run.state.goal = safeString(previous.goal, 6e3);
-            yield { type: "tool.progress", callId: "team-resume", toolName: "local.teamwork:resumer", chunk: "\u4ECE\u4E0A\u6B21\u68C0\u67E5\u70B9\u6062\u590D\u672A\u5B8C\u6210\u4EFB\u52A1\u4E0E\u56E2\u961F\u5BF9\u8BDD\u8BB0\u5F55\u3002" };
+            yield { type: "tool.progress", callId: "team-resume", toolName: "qwq416.teamwork:resumer", chunk: "\u4ECE\u4E0A\u6B21\u68C0\u67E5\u70B9\u6062\u590D\u672A\u5B8C\u6210\u4EFB\u52A1\u4E0E\u56E2\u961F\u5BF9\u8BDD\u8BB0\u5F55\u3002" };
           } else {
             run.chatBus = new TeamChatBus();
             run.state = {
@@ -3955,7 +4124,7 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
               tasks: [],
               modelAssignments: { coordinator: publicAssignment(modelConfig) },
               preChatCompleted: false,
-              teamChat: {
+              teamChat: resumeDiscussion ? JSON.parse(JSON.stringify(previous.teamChat)) : {
                 enabled: run.chatConfig.teamChatEnabled,
                 preChatEnabled: run.chatConfig.preChatEnabled,
                 maxRounds: run.chatConfig.chatMaxRounds,
@@ -3965,7 +4134,7 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
               providerId: modelConfig.providerId,
               model: modelConfig.model
             };
-            yield { type: "tool.started", callId: "team-plan", toolName: "local.teamwork:coordinator", arguments: { goal: run.state.goal } };
+            yield { type: "tool.started", callId: "team-plan", toolName: "qwq416.teamwork:coordinator", arguments: { goal: run.state.goal } };
             tasks = await loadAgentPlan(resumePlanning ? { ...args, userRequest: run.state.goal } : args, run, modelConfig, allTools);
             run.state.tasks = tasks;
             run.state.status = "running";
@@ -3975,14 +4144,30 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
             yield {
               type: "tool.finished",
               callId: "team-plan",
-              toolName: "local.teamwork:coordinator",
+              toolName: "qwq416.teamwork:coordinator",
               status: "success",
               result: tasks.map((task) => `${task.id}:${task.role}:${task.title}`).join("\n")
             };
           }
           if (!resumeFinalization && run.chatConfig.preChatEnabled && !run.state.preChatCompleted) {
-            for await (const event of runPreTaskDiscussion(tasks, args, run, allTools)) {
-              yield event;
+            const discussion = runPreTaskDiscussion(tasks, args, run, allTools);
+            let discussionCompleted = false;
+            while (true) {
+              const item = await discussion.next();
+              if (item.done) {
+                discussionCompleted = item.value === true;
+                break;
+              }
+              yield item.value;
+            }
+            if (!discussionCompleted) {
+              run.state.status = "paused";
+              run.state.pauseReason = run.budgetExpired ? "execution_budget" : "discussion_incomplete";
+              await persistState(run, args);
+              const content2 = run.budgetExpired ? "\u672C\u6BB5\u5DF2\u4FDD\u5B58\u5F53\u524D\u8FDB\u5EA6\u3002" : "\u8BA8\u8BBA\u672A\u5F62\u6210\u5171\u8BC6\uFF0C\u68C0\u67E5\u70B9\u5DF2\u4FDD\u5B58\u3002";
+              yield { type: "assistant.message", content: content2 };
+              yield { type: "completed", content: content2, workflowState: run.state };
+              return { workflowState: run.state };
             }
           }
           while (!resumeFinalization && taskGraphHasRemaining(tasks)) {
@@ -4006,7 +4191,7 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
             yield {
               type: "tool.progress",
               callId: "team-scheduler",
-              toolName: "local.teamwork:coordinator",
+              toolName: "qwq416.teamwork:coordinator",
               chunk: `\u5F00\u59CB\u6279\u6B21\uFF1A${batch.map((task) => `${ROLE_LABELS[task.role]} ${task.title}`).join("\u3001")}`
             };
             const results = /* @__PURE__ */ Object.create(null);
@@ -4023,6 +4208,9 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
               } else if (run.cancelled) {
                 task.status = "ready";
                 task.attempt = Math.max(0, task.attempt - 1);
+                if (run.budgetExpired && ((_h = task.modelAssignment) == null ? void 0 : _h.providerId) && ((_i = task.modelAssignment) == null ? void 0 : _i.model)) {
+                  task.relayExcludedModel = `${task.modelAssignment.providerId}:${task.modelAssignment.model}`;
+                }
                 task.error = safeString((result == null ? void 0 : result.error) || "\u7B49\u5F85\u7EE7\u7EED", 1200);
               } else {
                 const terminalFailure = ["OUTCOME_BLOCKED", "OUTCOME_INVALID", "ROLE_TOOL_DENIED", "WRITE_SCOPE_DENIED", "MODEL_OUTPUT_TRUNCATED", "MODEL_POOL_EMPTY"].includes(result == null ? void 0 : result.code);
@@ -4034,7 +4222,7 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
             run.state.tasks = tasks;
             run.state.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
             run.state.lastConfirmedResult = tasks.filter((task) => task.status === "completed").map((task) => `${task.id}: ${safeString(task.result, 300)}`).join("\n").slice(0, 3e3);
-            run.state.nextAction = ((_c = tasks.find((task) => task.status === "ready" || task.status === "pending" || task.status === "blocked")) == null ? void 0 : _c.id) || "finalize";
+            run.state.nextAction = ((_j = tasks.find((task) => task.status === "ready" || task.status === "pending" || task.status === "blocked")) == null ? void 0 : _j.id) || "finalize";
             const checkpoint = await persistState(run, args);
             yield { type: "tool.progress", callId: "team-checkpoint", toolName: "writeFile", chunk: checkpoint.persisted ? `\u6279\u6B21\u68C0\u67E5\u70B9\u5DF2\u4FDD\u5B58\uFF0C\u4E0B\u4E00\u52A8\u4F5C\uFF1A${run.state.nextAction}` : `\u68C0\u67E5\u70B9\u672A\u6301\u4E45\u5316\uFF1A${checkpoint.reason || "workspace unavailable"}` };
             if (run.cancelled) break;
@@ -4045,7 +4233,7 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
             if (tasks.every((task) => task.status === "completed")) run.state.finalizationPending = true;
             run.state.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
             await persistState(run, args);
-            const content2 = run.budgetExpired ? "\u672C\u8F6E\u8FBE\u5230\u6267\u884C\u65F6\u9650\uFF0C\u5DF2\u4FDD\u5B58\u5F53\u524D\u8FDB\u5EA6\uFF1B\u518D\u6B21\u53D1\u9001\u201C\u7EE7\u7EED\u201D\u53EF\u4ECE\u68C0\u67E5\u70B9\u6062\u590D\u3002" : "\u56E2\u961F\u5DE5\u4F5C\u6D41\u5DF2\u6682\u505C\u3002\u5DF2\u5B8C\u6210\u7ED3\u679C\u548C\u672A\u5B8C\u6210\u4EFB\u52A1\u5DF2\u5199\u5165\u5DE5\u4F5C\u6D41\u72B6\u6001\uFF1B\u518D\u6B21\u53D1\u9001\u201C\u7EE7\u7EED\u201D\u53EF\u4ECE\u672A\u5B8C\u6210\u4EFB\u52A1\u6062\u590D\u3002";
+            const content2 = run.budgetExpired ? ((_k = run.state.checkpoint) == null ? void 0 : _k.persisted) ? "\u672C\u6BB5\u5DF2\u4FDD\u5B58\u5F53\u524D\u8FDB\u5EA6\u3002" : "\u672C\u6BB5\u7ED3\u675F\uFF0C\u68C0\u67E5\u70B9\u4FDD\u5B58\u5931\u8D25\u3002" : "\u56E2\u961F\u5DE5\u4F5C\u6D41\u5DF2\u505C\u6B62\u3002";
             yield { type: "assistant.message", content: content2 };
             yield { type: "completed", content: content2, workflowState: run.state };
             return { workflowState: run.state };
@@ -4054,12 +4242,12 @@ ${tasks.map((t) => `- ${t.id} (${t.role}): ${t.title} | \u4F9D\u8D56: ${t.depend
           let blocked = tasks.some((task) => task.status === "blocked");
           run.state.finalizationPending = true;
           run.state.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-          const chatTranscript = ((_e = (_d = run.chatBus) == null ? void 0 : _d.messages) == null ? void 0 : _e.length) ? run.chatBus.formatTranscript(run.chatBus.getMessages({ limit: 16 })) : "";
+          const chatTranscript = ((_m = (_l = run.chatBus) == null ? void 0 : _l.messages) == null ? void 0 : _m.length) ? run.chatBus.formatTranscript(run.chatBus.getMessages({ limit: 16 })) : "";
           const integrationPrompt = [
             `\u7528\u6237\u76EE\u6807\uFF1A${run.state.goal}`,
             `\u5DE5\u4F5C\u533A\u6839\u8DEF\u5F84\uFF1A${safeString(args.workspacePath, 400) || "(\u672A\u6307\u5B9A)"}`,
             "\u8BC1\u636E\u7EA6\u675F\uFF1A\u9010\u9879\u6838\u5BF9\u4EFB\u52A1 evidence \u539F\u6587\uFF0C\u4E0D\u5F97\u628A\u5DF2\u6709 evidence \u63CF\u8FF0\u4E3A\u7F3A\u5931\u6216\u4E0D\u53EF\u6838\u9A8C\uFF1B\u82E5\u4EFB\u52A1\u6458\u8981\u4E0E evidence \u51B2\u7A81\uFF0C\u660E\u786E\u5217\u51FA\u51B2\u7A81\u5E76\u8981\u6C42\u590D\u6838\u3002",
-            ((_g = (_f = run.state.teamChat) == null ? void 0 : _f.discussion) == null ? void 0 : _g.summary) ? `\u56E2\u961F\u8BA8\u8BBA\u4F1A\u51B3\u8BAE\uFF1A
+            ((_o = (_n = run.state.teamChat) == null ? void 0 : _n.discussion) == null ? void 0 : _o.summary) ? `\u56E2\u961F\u8BA8\u8BBA\u4F1A\u51B3\u8BAE\uFF1A
 ${safeString(run.state.teamChat.discussion.summary, 1800)}` : "",
             chatTranscript ? `\u56E2\u961F\u534F\u4F5C\u4E92\u804A\u8BB0\u5F55\u6458\u8981\uFF1A
 ${safeString(chatTranscript, 2500)}` : "",
@@ -4072,7 +4260,8 @@ ${JSON.stringify(tasks.map((task) => ({ id: task.id, role: task.role, title: tas
             prompt: integrationPrompt,
             args,
             run,
-            previousAssignment: (_h = run.state.modelAssignments) == null ? void 0 : _h.integrator,
+            userPinnedModel: Boolean(args.providerId || args.model),
+            previousAssignment: (_p = run.state.modelAssignments) == null ? void 0 : _p.integrator,
             tools: [],
             onProgress: () => {
             },
@@ -4103,7 +4292,7 @@ ${evidenceLedger.join("\n")}` : "",
           run.state.finalizationPending = false;
           run.state.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
           await persistState(run, args);
-          run.state.nextAction = incomplete.length ? (_i = tasks.find((task) => task.status !== "completed")) == null ? void 0 : _i.id : "done";
+          run.state.nextAction = incomplete.length ? (_q = tasks.find((task) => task.status !== "completed")) == null ? void 0 : _q.id : "done";
           yield { type: "assistant.message", content };
           if (incomplete.length) {
             yield { type: "completed", content, workflowState: run.state, durationMs: Date.now() - run.startedAt };
@@ -4120,17 +4309,23 @@ ${evidenceLedger.join("\n")}` : "",
         } catch (error) {
           const cancelled = run.cancelled || error.code === "WORKFLOW_CANCELLED";
           if (run.state) {
-            if (!cancelled && ((_j = run.state.tasks) == null ? void 0 : _j.every((task) => task.status === "completed"))) run.state.finalizationPending = true;
+            if (!cancelled && ((_r = run.state.tasks) == null ? void 0 : _r.every((task) => task.status === "completed"))) run.state.finalizationPending = true;
             run.state.status = cancelled ? "paused" : "blocked";
-            if (cancelled && run.budgetExpired) run.state.pauseReason = "execution_budget";
-            run.state.error = safeString(error.message || error, 1200);
-            run.state.errorCode = error.code || "WORKFLOW_FAILED";
-            if (error.planError) run.state.planError = error.planError;
+            if (cancelled && run.budgetExpired) {
+              run.state.pauseReason = "execution_budget";
+              delete run.state.error;
+              delete run.state.errorCode;
+              delete run.state.planError;
+            } else {
+              run.state.error = safeString(error.message || error, 1200);
+              run.state.errorCode = error.code || "WORKFLOW_FAILED";
+              if (error.planError) run.state.planError = error.planError;
+            }
             run.state.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
             await persistState(run, args);
           }
           if (cancelled && run.state) {
-            const content = "\u56E2\u961F\u5DE5\u4F5C\u6D41\u5DF2\u6682\u505C\u3002\u518D\u6B21\u53D1\u9001\u201C\u7EE7\u7EED\u201D\u53EF\u4ECE\u4FDD\u5B58\u7684\u68C0\u67E5\u70B9\u6062\u590D\u3002";
+            const content = run.budgetExpired ? ((_s = run.state.checkpoint) == null ? void 0 : _s.persisted) ? "\u672C\u6BB5\u5DF2\u4FDD\u5B58\u5F53\u524D\u8FDB\u5EA6\u3002" : "\u672C\u6BB5\u7ED3\u675F\uFF0C\u68C0\u67E5\u70B9\u4FDD\u5B58\u5931\u8D25\u3002" : "\u56E2\u961F\u5DE5\u4F5C\u6D41\u5DF2\u505C\u6B62\u3002";
             yield { type: "assistant.message", content };
             yield { type: "completed", content, workflowState: run.state };
             return { workflowState: run.state };
@@ -4152,7 +4347,7 @@ ${evidenceLedger.join("\n")}` : "",
         }
       }
       async function runTeamChat(args = {}) {
-        var _a;
+        var _a, _b;
         const topic = safeString(args.topic, 4e3).trim();
         if (!topic) throw new WorkflowError("team-chat \u9700\u8981 topic", "CHAT_INVALID");
         const sessionId = safeString(args.sessionId, 200) || `team-chat-${Date.now()}`;
@@ -4160,6 +4355,11 @@ ${evidenceLedger.join("\n")}` : "",
         const normalizedArgs = { ...args, sessionId, turnId };
         const requestedParticipants = Array.isArray(args.participants) && args.participants.length ? args.participants.filter((role) => ROLE_NAMES.has(role)) : ["coordinator", "researcher", "implementer", "reviewer"];
         const participants = [.../* @__PURE__ */ new Set(["coordinator", ...requestedParticipants])];
+        const persistedRelayState = args.relayCheckpoint === true && args.workspacePath ? await loadCheckpoint(hostCall2, args.workspacePath, `chat:${sessionId}`) : null;
+        const restoredChatState = args.relayCheckpoint === true ? (persistedRelayState == null ? void 0 : persistedRelayState.chatState) || null : args.chatState || null;
+        if (args.relayCheckpoint === true && !restoredChatState) {
+          throw new WorkflowError("\u7FA4\u804A\u63A5\u529B\u68C0\u67E5\u70B9\u7F3A\u5931\uFF0C\u65E0\u6CD5\u5B89\u5168\u6062\u590D", "CHECKPOINT_MISSING");
+        }
         const run = {
           key: `chat:${sessionId}:${turnId}`,
           sessionKey: `chat:${sessionId}`,
@@ -4172,7 +4372,7 @@ ${evidenceLedger.join("\n")}` : "",
           cancelPromise: null,
           signalCancel: null,
           pendingApprovals: /* @__PURE__ */ new Map(),
-          chatBus: new TeamChatBus(((_a = args.chatState) == null ? void 0 : _a.messages) || []),
+          chatBus: new TeamChatBus((restoredChatState == null ? void 0 : restoredChatState.messages) || []),
           chatConfig: resolveTeamChatConfig({ chatMaxRounds: args.maxRounds }, null),
           state: {
             schemaVersion: VERSION,
@@ -4180,14 +4380,43 @@ ${evidenceLedger.join("\n")}` : "",
             status: "running",
             goal: topic,
             modelAssignments: {},
+            sessionId,
+            turnId,
+            chatState: restoredChatState && typeof restoredChatState === "object" ? restoredChatState : {
+              topic,
+              coordinator: "coordinator",
+              participants,
+              round: 0,
+              proposalVersion: 0,
+              lastProposer: null,
+              totalTokens: 0,
+              status: "RUNNING",
+              stopReason: "",
+              messages: [],
+              speakerQueue: ["coordinator"],
+              agreedAgents: [],
+              finalResult: "",
+              pendingNotice: ""
+            },
             updatedAt: (/* @__PURE__ */ new Date()).toISOString()
           },
           emit: (event) => emitWorkflowEvent2(turnId, event),
-          toolSessionId: `plugin:qwq416.teamwork:chat:${safeString(sessionId, 100)}`
+          toolSessionId: `plugin:qwq416.teamwork:chat:${safeString(sessionId, 100)}`,
+          budgetExpired: false,
+          budgetTimer: null
         };
         run.cancelPromise = new Promise((resolve) => {
           run.signalCancel = () => resolve(run.cancelToken);
         });
+        const requestedBudget = Number(args.executionBudgetMs) || DEFAULT_EXECUTION_BUDGET_MS;
+        if (requestedBudget > 0) run.budgetTimer = setTimeout(() => {
+          var _a2;
+          run.budgetExpired = true;
+          run.cancelled = true;
+          (_a2 = run.signalCancel) == null ? void 0 : _a2.call(run);
+        }, Math.min(MAX_EXECUTION_BUDGET_MS, Math.max(1e3, Math.floor(requestedBudget))));
+        activeRuns.set(run.key, run);
+        activeSessions.set(run.sessionKey, run);
         const events = [];
         try {
           const requestedProviderId = safeString(args.providerId, 200).trim();
@@ -4197,19 +4426,20 @@ ${evidenceLedger.join("\n")}` : "",
           const chatConfig = resolveTeamChatConfig({ chatMaxRounds: args.maxRounds }, run.modelPool);
           run.chatConfig = chatConfig;
           const maxRounds = chatConfig.chatMaxRounds;
-          const maxTotalTokens = Math.max(2e3, Math.floor(Number(args.maxTotalTokens) || DEFAULT_MAX_TOTAL_TOKENS));
+          const maxTotalTokens = Number(args.maxTotalTokens) > 0 ? Math.floor(Number(args.maxTotalTokens)) : void 0;
           const orchestrator = new GroupChatOrchestrator({
             participants,
             coordinator: "coordinator",
             bus: run.chatBus,
-            limits: { maxRounds, maxTotalTokens },
+            limits: { maxRounds, ...maxTotalTokens ? { maxTotalTokens } : {}, estimateBudget: Number(args.maxTotalTokens) > 0 },
             invokeAgent: async ({ agentId, prompt, round }) => {
-              var _a2, _b, _c;
+              var _a2, _b2, _c;
               const routed = await runRoleTurn({
                 role: agentId,
                 prompt,
                 args: normalizedArgs,
                 run,
+                userPinnedModel: Boolean(args.providerId || args.model),
                 previousAssignment: (_a2 = run.state.modelAssignments) == null ? void 0 : _a2[agentId],
                 modelOptions: requestedModelOptions,
                 tools: [],
@@ -4218,7 +4448,7 @@ ${evidenceLedger.join("\n")}` : "",
                 chatMode: "group-chat"
               });
               run.state.modelAssignments[agentId] = publicAssignment(routed.config);
-              const usage = ((_b = routed.output) == null ? void 0 : _b.usage) || {};
+              const usage = ((_b2 = routed.output) == null ? void 0 : _b2.usage) || {};
               return {
                 text: ((_c = routed.output) == null ? void 0 : _c.content) || "",
                 tokens: (Number(usage.input) || 0) + (Number(usage.output) || 0)
@@ -4239,18 +4469,62 @@ ${evidenceLedger.join("\n")}` : "",
               run.state.status = chatState2.status;
               run.state.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
               if (args.workspacePath) {
-                await saveCheckpoint(hostCall2, args.workspacePath, `chat:${sessionId}`, run.state).catch(() => {
-                });
+                run.state.checkpoint = await saveCheckpoint(hostCall2, args.workspacePath, `chat:${sessionId}`, run.state).catch(() => null);
               }
             }
           });
           const chatState = await orchestrator.run(topic, {
-            restoredState: args.chatState || null,
+            restoredState: restoredChatState,
             shouldAbort: () => run.cancelled
           });
+          if (run.budgetExpired && chatState.status === "PAUSED") {
+            const progress = `${chatState.messages.length}:${chatState.round}`;
+            const stalls = args.relayProgress === progress ? (Number(args.relayStalls) || 0) + 1 : 0;
+            if (args.workspacePath && !((_a = run.state.checkpoint) == null ? void 0 : _a.persisted) || stalls >= 2) {
+              const content = stalls >= 2 ? "\u7FA4\u804A\u8FDE\u7EED\u4E24\u6BB5\u6CA1\u6709\u8FDB\u5C55\uFF0C\u5DF2\u505C\u6B62\u63A5\u529B\u3002" : "\u7FA4\u804A\u68C0\u67E5\u70B9\u5199\u5165\u5931\u8D25\uFF0C\u5DF2\u505C\u6B62\u63A5\u529B\u3002";
+              return {
+                ok: false,
+                workflowId: "qwq416.teamwork:team-chat",
+                execution: "in-process",
+                subagents: 0,
+                status: "blocked",
+                content,
+                error: content,
+                code: stalls >= 2 ? "RELAY_STALLED" : "CHECKPOINT_FAILED",
+                chatState
+              };
+            }
+            return {
+              ok: true,
+              workflowId: "qwq416.teamwork:team-chat",
+              execution: "in-process",
+              subagents: 0,
+              status: "running",
+              chatState: chatRelayCheckpointed(run, args) ? compactChatRelayState(chatState) : chatState,
+              checkpoint: run.state.checkpoint || null,
+              totalTokens: chatState.totalTokens,
+              content: "\u7FA4\u804A\u5DF2\u4FDD\u5B58\u53D1\u8A00\u961F\u5217\uFF0C\u4E3B\u667A\u80FD\u4F53\u8BF7\u7ACB\u5373\u7528 nextCall \u63A5\u529B\u3002",
+              nextCall: {
+                topic,
+                participants,
+                maxRounds,
+                maxTotalTokens: args.maxTotalTokens,
+                workspacePath: args.workspacePath,
+                sessionId,
+                ...chatRelayCheckpointed(run, args) ? { relayCheckpoint: true } : { chatState },
+                relayChat: true,
+                relayProgress: progress,
+                relayStalls: stalls,
+                ...args.providerId ? { providerId: args.providerId } : {},
+                ...args.model ? { model: args.model } : {},
+                ...args.reasoningEffort ? { reasoningEffort: args.reasoningEffort } : {},
+                executionBudgetMs: Number.isFinite(Number(args.executionBudgetMs)) ? Math.min(11e4, Math.max(1e3, Math.floor(Number(args.executionBudgetMs)))) : 105e3
+              }
+            };
+          }
           return {
             ok: true,
-            workflowId: "local.teamwork:team-chat",
+            workflowId: "qwq416.teamwork:team-chat",
             execution: "in-process",
             subagents: 0,
             status: chatState.status,
@@ -4267,7 +4541,61 @@ ${evidenceLedger.join("\n")}` : "",
             modelAssignments: run.state.modelAssignments,
             events: events.slice(-50)
           };
+        } catch (error) {
+          if (!run.budgetExpired) throw error;
+          run.state.chatState.status = "PAUSED";
+          run.state.chatState.stopReason = "\u6267\u884C\u5206\u7247\u7ED3\u675F\uFF1B\u8BA8\u8BBA\u5DF2\u4FDD\u5B58";
+          run.state.checkpoint = args.workspacePath ? await saveCheckpoint(hostCall2, args.workspacePath, `chat:${sessionId}`, run.state).catch(() => null) : { persisted: true, storage: "in-memory" };
+          if (args.workspacePath && !((_b = run.state.checkpoint) == null ? void 0 : _b.persisted)) return {
+            ok: false,
+            workflowId: "qwq416.teamwork:team-chat",
+            execution: "in-process",
+            subagents: 0,
+            status: "blocked",
+            code: "CHECKPOINT_FAILED",
+            error: "\u7FA4\u804A\u68C0\u67E5\u70B9\u5199\u5165\u5931\u8D25\uFF0C\u5DF2\u505C\u6B62\u63A5\u529B\u3002",
+            chatState: run.state.chatState
+          };
+          const progress = `${run.state.chatState.messages.length}:${run.state.chatState.round}`;
+          const stalls = args.relayProgress === progress ? (Number(args.relayStalls) || 0) + 1 : 0;
+          if (stalls >= 2) return {
+            ok: false,
+            workflowId: "qwq416.teamwork:team-chat",
+            execution: "in-process",
+            subagents: 0,
+            status: "blocked",
+            code: "RELAY_STALLED",
+            error: "\u7FA4\u804A\u8FDE\u7EED\u4E24\u6BB5\u6CA1\u6709\u8FDB\u5C55\uFF0C\u5DF2\u505C\u6B62\u63A5\u529B\u3002",
+            chatState: run.state.chatState
+          };
+          const checkpointed = chatRelayCheckpointed(run, args);
+          return {
+            ok: true,
+            workflowId: "qwq416.teamwork:team-chat",
+            execution: "in-process",
+            subagents: 0,
+            status: "running",
+            chatState: checkpointed ? compactChatRelayState(run.state.chatState) : run.state.chatState,
+            checkpoint: run.state.checkpoint || null,
+            content: "\u7FA4\u804A\u5DF2\u4FDD\u5B58\u5F53\u524D\u72B6\u6001\uFF0C\u4E3B\u667A\u80FD\u4F53\u8BF7\u7ACB\u5373\u7528 nextCall \u63A5\u529B\u3002",
+            nextCall: {
+              topic,
+              participants,
+              maxRounds: args.maxRounds,
+              maxTotalTokens: args.maxTotalTokens,
+              workspacePath: args.workspacePath,
+              sessionId,
+              ...checkpointed ? { relayCheckpoint: true } : { chatState: run.state.chatState },
+              relayChat: true,
+              relayProgress: progress,
+              relayStalls: stalls,
+              executionBudgetMs: Number.isFinite(Number(args.executionBudgetMs)) ? Math.min(11e4, Math.max(1e3, Math.floor(Number(args.executionBudgetMs)))) : 105e3
+            }
+          };
         } finally {
+          clearTimeout(run.budgetTimer);
+          activeRuns.delete(run.key);
+          if (activeSessions.get(run.sessionKey) === run) activeSessions.delete(run.sessionKey);
           for (const streamId of run.streams) await hostCall2("host.model.cancel", { streamId }).catch(() => ({}));
           for (const handleId of run.handles) await hostCall2("host.model.close", { handleId }).catch(() => ({}));
         }
@@ -4414,13 +4742,14 @@ var require_model_pool = __commonJS({
       }
       const maxSwitches = finiteNumber(source.maxModelSwitches, 2);
       const chatMaxRounds = finiteNumber(source.chatMaxRounds, DEFAULT_CHAT_MAX_ROUNDS);
+      const normalizedChatMaxRounds = Math.floor(chatMaxRounds);
       return {
         modelPool: [...merged.values()].slice(0, 64),
         fallbackEnabled: source.fallbackEnabled !== false,
         maxModelSwitches: Math.max(0, Math.min(5, Math.floor(maxSwitches))),
         teamChatEnabled: source.teamChatEnabled !== false,
         preChatEnabled: source.preChatEnabled !== false,
-        chatMaxRounds: Math.max(2, Math.min(24, Math.floor(chatMaxRounds))),
+        chatMaxRounds: normalizedChatMaxRounds === 0 ? 0 : Math.max(2, Math.min(1e4, normalizedChatMaxRounds)),
         assignments,
         updatedAt: normalizedString(source.updatedAt, 64)
       };
@@ -4526,7 +4855,8 @@ var require_model_pool = __commonJS({
     function chooseModel2(role, pool, catalog, previous, now = Date.now(), options = {}) {
       const failed = new Set(Array.isArray(previous == null ? void 0 : previous.failedModels) ? previous.failedModels.filter((item) => typeof item === "string") : []);
       const maxSwitches = pool.fallbackEnabled === false ? 0 : pool.maxModelSwitches;
-      const candidates = failed.size > maxSwitches ? [] : candidatesForRole(role, pool, catalog, now, options).filter((item) => !failed.has(`${item.entry.providerId}:${item.entry.model}`));
+      const excluded = new Set(Array.isArray(options.excludeModels) ? options.excludeModels.filter((item) => typeof item === "string") : []);
+      const candidates = failed.size > maxSwitches ? [] : candidatesForRole(role, pool, catalog, now, options).filter((item) => !failed.has(`${item.entry.providerId}:${item.entry.model}`) && !excluded.has(`${item.entry.providerId}:${item.entry.model}`));
       const priorKey = previous && typeof previous === "object" ? `${previous.providerId}:${previous.model}` : "";
       const prior = previous && !failed.has(priorKey) ? candidates.find((item) => `${item.entry.providerId}:${item.entry.model}` === priorKey) : null;
       const selected = prior || candidates[0];
@@ -4609,6 +4939,7 @@ var workflowHandlers = createWorkflowHandlers({
   modelPool: { loadPool, savePool, normalizePool, chooseModel, modelCatalog: savedModelCatalog }
 });
 function compactWorkflowState(state) {
+  var _a;
   if (!state || typeof state !== "object") return null;
   return {
     status: state.status || "",
@@ -4621,24 +4952,25 @@ function compactWorkflowState(state) {
     teamChat: state.teamChat ? {
       enabled: state.teamChat.enabled !== false,
       preChatEnabled: state.teamChat.preChatEnabled !== false,
-      maxRounds: state.teamChat.maxRounds || 8,
+      maxRounds: (_a = state.teamChat.maxRounds) != null ? _a : 8,
       discussion: state.teamChat.discussion || null,
       messageCount: Array.isArray(state.teamChat.messages) ? state.teamChat.messages.length : 0
     } : null,
     tasks: Array.isArray(state.tasks) ? state.tasks.map((task) => {
-      var _a;
+      var _a2;
       return {
         id: task.id,
         role: task.role,
         title: task.title,
         status: task.status,
-        model: ((_a = task.modelAssignment) == null ? void 0 : _a.model) || "",
+        model: ((_a2 = task.modelAssignment) == null ? void 0 : _a2.model) || "",
         error: task.error || ""
       };
     }) : []
   };
 }
 async function runTeamWorkflowTool(args = {}) {
+  var _a, _b, _c, _d, _e;
   const workspacePath = typeof args.workspacePath === "string" && args.workspacePath.trim() ? args.workspacePath.trim() : process.env.AICODE_WORKSPACE || process.cwd();
   const sessionId = typeof args.sessionId === "string" && args.sessionId.trim() ? args.sessionId.trim().slice(0, 256) : `plugin:qwq416.teamwork:${crypto.createHash("sha256").update(workspacePath).digest("hex").slice(0, 24)}`;
   const turnId = typeof args.turnId === "string" && args.turnId.trim() ? args.turnId.trim().slice(0, 256) : `team-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
@@ -4658,7 +4990,16 @@ async function runTeamWorkflowTool(args = {}) {
     ...Number.isFinite(Number(args.chatMaxRounds)) ? { chatMaxRounds: Number(args.chatMaxRounds) } : {},
     executionBudgetMs: typeof args.executionBudgetMs === "number" && Number.isFinite(args.executionBudgetMs) ? args.executionBudgetMs : 105e3,
     ...Array.isArray(args.recentMessages) ? { recentMessages: args.recentMessages.slice(-8) } : {},
-    ...args.workflowState && typeof args.workflowState === "object" && !Array.isArray(args.workflowState) ? { workflowState: args.workflowState } : {}
+    ...args.relayTurnId ? { relayTurnId: args.relayTurnId } : {},
+    ...args.relayProgress ? { relayProgress: args.relayProgress } : {},
+    ...Number.isInteger(args.relayStalls) ? { relayStalls: args.relayStalls } : {},
+    ...args.relayChat === true ? { relayChat: true } : {},
+    ...args.relayProgress ? { relayProgress: args.relayProgress } : {},
+    ...Number.isInteger(args.relayStalls) ? { relayStalls: args.relayStalls } : {},
+    ...args.relayChat === true ? { relayChat: true } : {},
+    ...args.relayProgress ? { relayProgress: args.relayProgress } : {},
+    ...Number.isInteger(args.relayStalls) ? { relayStalls: args.relayStalls } : {},
+    ...args.relayChat === true ? { relayChat: true } : {}
   };
   const events = [];
   let latestAssistant = "";
@@ -4682,7 +5023,7 @@ async function runTeamWorkflowTool(args = {}) {
   } catch (error2) {
     return {
       ok: false,
-      workflowId: "local.teamwork:team",
+      workflowId: "qwq416.teamwork:team",
       execution: "in-process",
       subagents: 0,
       error: String((error2 == null ? void 0 : error2.message) || error2),
@@ -4692,11 +5033,41 @@ async function runTeamWorkflowTool(args = {}) {
   }
   const state = (finalEvent == null ? void 0 : finalEvent.workflowState) || (failedEvent == null ? void 0 : failedEvent.workflowState) || null;
   const status = (state == null ? void 0 : state.status) || (failedEvent ? "failed" : "completed");
+  if (status === "paused" && state.pauseReason === "execution_budget") {
+    const progress = [
+      state.tasks.length,
+      state.tasks.filter((t) => t.status === "completed").length,
+      ((_b = (_a = state.teamChat) == null ? void 0 : _a.discussionState) == null ? void 0 : _b.round) || ((_d = (_c = state.teamChat) == null ? void 0 : _c.discussion) == null ? void 0 : _d.rounds) || 0,
+      !!state.preChatCompleted,
+      !!state.finalizationPending
+    ].join(":");
+    const stalls = args.relayProgress === progress ? (Number(args.relayStalls) || 0) + 1 : 0;
+    const base = { workflowId: "qwq416.teamwork:team", execution: "in-process", subagents: 0, summary: compactWorkflowState(state) };
+    if (!((_e = state.checkpoint) == null ? void 0 : _e.persisted) || stalls >= 2) {
+      const error2 = stalls >= 2 ? "\u8FDE\u7EED\u4E24\u6BB5\u6CA1\u6709\u8FDB\u5C55\uFF0C\u5DF2\u505C\u6B62\u91CD\u590D\u8C03\u5EA6\u3002" : "\u68C0\u67E5\u70B9\u5199\u5165\u5931\u8D25\uFF0C\u5DF2\u505C\u6B62\u5206\u6BB5\u8C03\u5EA6\u3002";
+      return { ...base, ok: false, status: "blocked", error: error2, content: error2, code: stalls >= 2 ? "RELAY_STALLED" : "CHECKPOINT_FAILED" };
+    }
+    const { turnId: previousTurn, ...next } = request;
+    return {
+      ...base,
+      ok: true,
+      status: "running",
+      content: "\u4EFB\u52A1\u5C1A\u672A\u5B8C\u6210\uFF0C\u4E3B\u667A\u80FD\u4F53\u8BF7\u7ACB\u5373\u4EE5 nextCall \u53C2\u6570\u8C03\u7528 team-run\u3002",
+      nextCall: {
+        ...next,
+        executionBudgetMs: Number.isFinite(Number(next.executionBudgetMs)) ? Math.min(11e4, Math.max(1e3, Math.floor(Number(next.executionBudgetMs)))) : 105e3,
+        relayTurnId: previousTurn,
+        relayProgress: progress,
+        relayStalls: stalls,
+        relayChat: args.relayChat || false
+      }
+    };
+  }
   const blocked = status === "blocked" || status === "failed";
   const error = (state == null ? void 0 : state.error) || (failedEvent == null ? void 0 : failedEvent.message) || "";
   return {
     ok: !blocked,
-    workflowId: "local.teamwork:team",
+    workflowId: "qwq416.teamwork:team",
     execution: "in-process",
     subagents: 0,
     status,
@@ -4719,12 +5090,13 @@ async function runTeamChatTool(args = {}) {
       topic,
       workspacePath,
       sessionId,
-      turnId
+      turnId,
+      executionBudgetMs: typeof args.executionBudgetMs === "number" ? Math.min(11e4, Math.max(1e3, args.executionBudgetMs)) : 105e3
     });
   } catch (error) {
     return {
       ok: false,
-      workflowId: "local.teamwork:team-chat",
+      workflowId: "qwq416.teamwork:team-chat",
       execution: "in-process",
       subagents: 0,
       error: String((error == null ? void 0 : error.message) || error),

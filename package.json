@@ -1,6 +1,6 @@
 {
   "name": "local-teamwork-plugin",
-  "version": "1.7.21",
+  "version": "1.7.40",
   "private": true,
   "description": "Executable AiCode multi-agent team workflow plugin",
   "main": "dist/main.js",

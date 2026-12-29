@@ -27,8 +27,9 @@
     },
     "maxRounds": {
       "type": "integer",
-      "minimum": 2,
-      "maximum": 24
+      "minimum": 0,
+      "maximum": 10000,
+      "description": "0 表示不设轮数上限；正整数表示最大轮数。"
     },
     "maxTotalTokens": {
       "type": "integer",
@@ -59,9 +60,12 @@
       "type": "string",
       "maxLength": 64
     },
-    "chatState": {
-      "type": "object"
-    }
+    "chatState": {"type": "object"},
+    "relayCheckpoint": {"type": "boolean"},
+    "relayChat": {"type": "boolean"},
+    "executionBudgetMs": {"type": "integer", "minimum": 1000, "maximum": 110000},
+    "relayProgress": {"type": "string", "maxLength": 128},
+    "relayStalls": {"type": "integer", "minimum": 0, "maximum": 2}
   },
   "required": [
     "topic"

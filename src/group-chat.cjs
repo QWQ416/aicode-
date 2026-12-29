@@ -4,13 +4,13 @@ const crypto = require('crypto');
 
 const DEFAULT_MAX_ROUNDS = 8;
 const MIN_MAX_ROUNDS = 2;
-const MAX_MAX_ROUNDS = 24;
+const MAX_MAX_ROUNDS = 10000;
 const DEFAULT_MAX_TOTAL_TOKENS = 48000;
 const DEFAULT_MAX_PING_PONG = 3;
 const DEFAULT_MAX_STALE_ROUNDS = 4;
 const DEFAULT_MAX_AGENT_TURNS = 5;
 const MAX_CHAT_MESSAGES = 60;
-const MAX_MESSAGE_CONTENT = 1800;
+const MAX_MESSAGE_CONTENT = 12000;
 
 const VALID_INTENTS = new Set([
   'PROPOSE',
@@ -30,7 +30,9 @@ function safeText(value, max = MAX_MESSAGE_CONTENT) {
 function clampMaxRounds(value, fallback = DEFAULT_MAX_ROUNDS) {
   const num = Number(value);
   if (!Number.isFinite(num)) return fallback;
-  return Math.max(MIN_MAX_ROUNDS, Math.min(MAX_MAX_ROUNDS, Math.floor(num)));
+  const rounds = Math.floor(num);
+  if (rounds === 0) return 0;
+  return Math.max(MIN_MAX_ROUNDS, Math.min(MAX_MAX_ROUNDS, rounds));
 }
 
 function normalizeRecipients(to, fallback = ['ALL']) {
@@ -171,7 +173,7 @@ class TeamChatBus {
     }
     return messages.map(m => {
       const roundTag = m.round > 0 ? `Round ${m.round} | v${m.proposalVersion}` : (m.taskId ? `Task ${m.taskId}` : 'TeamChat');
-      return `[${m.id} | ${roundTag} | ${m.from} -> ${m.to.join(',')} | ${m.intent}]: ${m.content}`;
+      return `[${m.id} | ${roundTag} | ${m.from} -> ${normalizeRecipients(m.to).join(',')} | ${m.intent}]: ${m.content}`;
     }).join('\n');
   }
 
@@ -186,15 +188,23 @@ class TeamChatBus {
 class CircuitBreaker {
   constructor(options = {}) {
     this.maxRounds = clampMaxRounds(options.maxRounds, DEFAULT_MAX_ROUNDS);
-    this.maxTotalTokens = Math.max(1000, Math.floor(Number(options.maxTotalTokens) || DEFAULT_MAX_TOTAL_TOKENS));
+    this.maxTotalTokens = Number.isFinite(Number(options.maxTotalTokens)) && Number(options.maxTotalTokens) > 0
+      ? Math.max(1000, Math.floor(Number(options.maxTotalTokens))) : Infinity;
     this.maxPingPong = Math.max(2, Math.floor(Number(options.maxPingPong) || DEFAULT_MAX_PING_PONG));
     this.maxStaleRounds = Math.max(2, Math.floor(Number(options.maxStaleRounds) || DEFAULT_MAX_STALE_ROUNDS));
-    this.maxAgentTurns = Math.max(2, Math.floor(Number(options.maxAgentTurns) || DEFAULT_MAX_AGENT_TURNS));
+    const maxAgentTurns = options.maxAgentTurns === undefined && Number(options.maxRounds) === 0
+      ? 0
+      : Number(options.maxAgentTurns);
+    this.maxAgentTurns = maxAgentTurns === 0
+      ? Infinity
+      : Math.max(2, Math.floor(maxAgentTurns || DEFAULT_MAX_AGENT_TURNS));
+    this.unlimitedRounds = this.maxRounds === 0;
 
     this.staleCounter = 0;
     this.lastVersion = 0;
     this.fallbackStreak = 0;
     this.seenHashes = new Set();
+    this.seenHashQueue = [];
     this.agentTurnCounts = new Map();
   }
 
@@ -230,7 +240,7 @@ class CircuitBreaker {
       };
     }
 
-    if (state.round >= this.maxRounds) {
+    if (this.maxRounds > 0 && state.round >= this.maxRounds) {
       return {
         tripped: true,
         action: 'FORCE_FINALIZE',
@@ -255,8 +265,14 @@ class CircuitBreaker {
       };
     }
     this.seenHashes.add(msgHash);
+    this.seenHashQueue.push(msgHash);
+    if (this.seenHashQueue.length > MAX_CHAT_MESSAGES) {
+      this.seenHashes.delete(this.seenHashQueue.shift());
+    }
 
     if (
+      !this.unlimitedRounds &&
+      this.maxAgentTurns !== Infinity &&
       latestMsg.from !== state.coordinator &&
       this.agentTurnCounts.get(latestMsg.from) > this.maxAgentTurns
     ) {
@@ -318,7 +334,9 @@ class GroupChatOrchestrator {
     this.onMessage = onMessage;
     this.onCheckpoint = onCheckpoint;
     this.limits = { ...limits, maxRounds: clampMaxRounds(limits.maxRounds, DEFAULT_MAX_ROUNDS) };
-    this.breaker = new CircuitBreaker(this.limits);
+    const breakerLimits = { ...this.limits };
+    if (this.limits.maxRounds === 0 && limits.maxAgentTurns === undefined) breakerLimits.maxAgentTurns = 0;
+    this.breaker = new CircuitBreaker(breakerLimits);
   }
 
   createInitialState(topic, restoredState = null) {
@@ -333,12 +351,15 @@ class GroupChatOrchestrator {
         totalTokens: Math.max(0, Math.floor(Number(restoredState.totalTokens) || 0)),
         status: 'RUNNING',
         stopReason: '',
-        messages: Array.isArray(restoredState.messages) ? restoredState.messages.slice(-MAX_CHAT_MESSAGES) : [],
+        messages: Array.isArray(restoredState.messages)
+          ? new TeamChatBus(restoredState.messages).toJSON().slice(-MAX_CHAT_MESSAGES)
+          : [],
         speakerQueue: Array.isArray(restoredState.speakerQueue) && restoredState.speakerQueue.length
           ? [...restoredState.speakerQueue]
           : [this.coordinator],
         agreedAgents: new Set(Array.isArray(restoredState.agreedAgents) ? restoredState.agreedAgents : []),
-        finalResult: safeText(restoredState.finalResult, 5000)
+        finalResult: safeText(restoredState.finalResult, 5000),
+        pendingNotice: safeText(restoredState.pendingNotice, 2000)
       };
     }
     return {
@@ -354,7 +375,8 @@ class GroupChatOrchestrator {
       messages: [],
       speakerQueue: [this.coordinator],
       agreedAgents: new Set(),
-      finalResult: ''
+      finalResult: '',
+      pendingNotice: ''
     };
   }
 
@@ -370,7 +392,7 @@ class GroupChatOrchestrator {
     return [
       `# 团队讨论会议题\n${state.topic}`,
       `# 参会角色\n${this.participants.join(', ')}（你当前身份：**${currentAgentId}**，主持人/仲裁者：${this.coordinator}）`,
-      `# 当前会议状态\n轮次: ${state.round}/${this.limits.maxRounds} | 当前方案版本: v${state.proposalVersion} | 已签字同意当前版本: ${agreedList}`,
+      `# 当前会议状态\n轮次: ${state.round}/${this.limits.maxRounds > 0 ? this.limits.maxRounds : '不限'} | 当前方案版本: v${state.proposalVersion} | 已签字同意当前版本: ${agreedList}`,
       systemNotice ? `# 调度系统提示\n${systemNotice}` : '',
       `# 历史对话记录\n${transcript}`,
       `# 群聊协作规范与输出格式
@@ -442,6 +464,14 @@ class GroupChatOrchestrator {
   }
 
   _serializeState(state) {
+    let finalResult = state.finalResult;
+    if (state.status === 'PAUSED') {
+      finalResult = `群聊分段暂停；已保留第 ${state.round} 轮状态。\n${state.messages.slice(-4).map(m => `[${m.from}] ${m.content}`).join('\n')}`.slice(0, 5000);
+    }
+    if (state.status === 'FORCED_STOP') {
+      const missing = state.participants.filter(id => !state.messages.some(m => m.from === id));
+      if (missing.length) finalResult = `讨论未完成，尚未发言：${missing.join('、')}。\n${finalResult || ''}`;
+    }
     return {
       topic: state.topic,
       coordinator: state.coordinator,
@@ -455,7 +485,8 @@ class GroupChatOrchestrator {
       messages: state.messages.slice(-MAX_CHAT_MESSAGES),
       speakerQueue: [...state.speakerQueue],
       agreedAgents: [...state.agreedAgents],
-      finalResult: state.finalResult
+      finalResult,
+      pendingNotice: safeText(state.pendingNotice, 2000)
     };
   }
 
@@ -467,7 +498,7 @@ class GroupChatOrchestrator {
 
   async run(topic, { restoredState = null, shouldAbort = null } = {}) {
     const state = this.createInitialState(topic, restoredState);
-    let pendingNotice = '';
+    let pendingNotice = state.pendingNotice || '';
 
     while (state.status === 'RUNNING') {
       if (typeof shouldAbort === 'function' && shouldAbort()) {
@@ -477,11 +508,15 @@ class GroupChatOrchestrator {
         break;
       }
 
-      if (state.round >= this.limits.maxRounds || state.totalTokens >= this.breaker.maxTotalTokens) {
+      const remaining = this.breaker.maxTotalTokens - state.totalTokens;
+      const estimate = this.limits.estimateBudget === false || this.limits.maxTotalTokens == null || !Number.isFinite(this.breaker.maxTotalTokens)
+        ? 0 : Number(state.messages[state.messages.length - 1]?.tokenUsage) || 0;
+      if ((this.limits.maxRounds > 0 && state.round >= this.limits.maxRounds) || remaining <= 0 || estimate > remaining) {
         state.status = 'FORCED_STOP';
-        state.stopReason = state.round >= this.limits.maxRounds
+        state.stopReason = this.limits.maxRounds > 0 && state.round >= this.limits.maxRounds
           ? `达到群聊最大轮次上限 (${this.limits.maxRounds})`
-          : `达到 Token 预算上限 (${this.breaker.maxTotalTokens})`;
+          : remaining <= 0 ? `达到 Token 预算上限 (${this.breaker.maxTotalTokens})`
+          : `剩余 ${remaining} Token，按上一轮估算下一轮需要 ${estimate} Token，提前停止`; 
         state.finalResult = state.finalResult || state.messages.slice(-4).map(m => `[${m.from}] ${m.content}`).join('\n').slice(0, 3000);
         await this._emitCheckpoint(state);
         break;
@@ -493,7 +528,7 @@ class GroupChatOrchestrator {
       if (state.round > 0 && unheard.length) {
         nextAgentId = state.speakerQueue.find(id => unheard.includes(id)) || unheard[0];
       }
-      const finalizing = state.round === this.limits.maxRounds - 1 &&
+      const finalizing = this.limits.maxRounds > 0 && state.round === this.limits.maxRounds - 1 &&
         nextAgentId === this.coordinator && unheard.length === 0;
       const queuedIndex = state.speakerQueue.indexOf(nextAgentId);
       if (queuedIndex >= 0) state.speakerQueue.splice(queuedIndex, 1);
@@ -503,16 +538,38 @@ class GroupChatOrchestrator {
         ? `这是轮次预算内的最后一次发言。请以 FINALIZE 汇总已形成的结论、未决分歧和未发言角色；不把未签字或未审查部分说成全员共识。`
         : pendingNotice;
       const prompt = this.buildAgentPrompt(state, nextAgentId, notice);
+      state.pendingNotice = notice;
       pendingNotice = '';
 
-      const response = await this.invokeAgent({
-        agentId: nextAgentId,
-        prompt,
-        round: state.round,
-        state: this._serializeState(state),
-        finalizing
-      });
+      state.speakerQueue.unshift(nextAgentId);
+      await this._emitCheckpoint(state);
+      let response;
+      try {
+        response = await this.invokeAgent({
+          agentId: nextAgentId,
+          prompt,
+          round: state.round,
+          state: this._serializeState(state),
+          finalizing
+        });
+      } catch (error) {
+        if (typeof shouldAbort === 'function' && shouldAbort()) {
+          const pending = state.speakerQueue.indexOf(nextAgentId);
+          if (pending >= 0) state.speakerQueue.splice(pending, 1);
+          state.round = Math.max(0, state.round - 1);
+          state.speakerQueue.unshift(nextAgentId);
+          state.status = 'PAUSED';
+          state.stopReason = '执行分片结束；当前发言角色和已完成讨论已保存';
+          state.finalResult = this._serializeState(state).finalResult;
+          await this._emitCheckpoint(state);
+          break;
+        }
+        throw error;
+      }
+      const reserved = state.speakerQueue.indexOf(nextAgentId);
+      if (reserved >= 0) state.speakerQueue.splice(reserved, 1);
 
+      state.pendingNotice = '';
       const parsed = parseAgentChatMessage(response?.text || '', nextAgentId);
       const tokens = Math.max(0, Math.floor(Number(response?.tokens) || 0));
       state.totalTokens += tokens;
@@ -558,6 +615,13 @@ class GroupChatOrchestrator {
         state.status = 'CONSENSUS';
         state.stopReason = '协调者已确认团队共识并输出会议决议';
         state.finalResult = posted.content;
+        await this._emitCheckpoint(state);
+        break;
+      }
+      if (state.totalTokens >= this.breaker.maxTotalTokens) {
+        state.status = 'FORCED_STOP';
+        state.stopReason = `达到 Token 预算上限 (${state.totalTokens}/${this.breaker.maxTotalTokens})`;
+        state.finalResult = finalizing ? posted.content : state.messages.slice(-4).map(m => `[${m.from}] ${m.content}`).join('\n').slice(0, 3000);
         await this._emitCheckpoint(state);
         break;
       }

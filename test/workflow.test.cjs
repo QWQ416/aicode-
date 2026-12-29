@@ -35,7 +35,8 @@ function makeFakeHost(options = {}) {
     streams: new Map(),
     handles: new Map(),
     files: new Map(),
-    activeTurn: ''
+    activeTurn: '',
+    groupCoordinatorCalls: 0
   };
   let streamNumber = 0;
   let handleNumber = 0;
@@ -56,6 +57,13 @@ function makeFakeHost(options = {}) {
         state.hangSignaled = true;
         workerReadStarted();
       }
+      await new Promise(() => {});
+    }
+    const plannerRole = String(params.systemPrompt || '').match(/团队工作流中的 ([a-z]+)/)?.[1];
+    if (options.hangGroupChatMethod === method && String(params.systemPrompt || '').includes('团队多角色讨论会') &&
+        (!options.hangGroupChatRole || plannerRole === options.hangGroupChatRole) && !state.groupChatHung) {
+      state.groupChatHung = true;
+      if (!state.hangSignaled) { state.hangSignaled = true; workerReadStarted(); }
       await new Promise(() => {});
     }
     if (options.hangModelMethod === method &&
@@ -87,9 +95,17 @@ function makeFakeHost(options = {}) {
       if (role === 'integrator') state.integratorPrompt = params.messages?.[0]?.content || '';
       if (role === 'reviewer') state.reviewerPrompt = params.messages?.[0]?.content || '';
       let final;
-      if (role === 'coordinator') {
+      if (options.groupChatProtocol && String(params.systemPrompt || '').includes('团队多角色讨论会')) {
+        if (role === 'coordinator') state.groupCoordinatorCalls += 1;
+        const intent = role === 'coordinator' ? (state.groupCoordinatorCalls === 1 ? 'PROPOSE' : 'FINALIZE') : 'AGREE';
+        final = {content:JSON.stringify({intent,to:['ALL'],content:`${role} reviewed the checkpoint`,needsReply:intent==='PROPOSE'}),usage:{input:1,output:1}};
+      } else if (role === 'coordinator') {
         const plan = state.plans?.length ? state.plans.shift() : state.plan;
-        final = { content: JSON.stringify(plan), usage: { input: 10, output: 20, cachedInput: 0, cacheCreation: 0 } };
+        if (options.coordinatorToolThenPlan && !params.messages?.some(message => message.role === 'tool')) {
+          final = {content:'',toolCalls:[{id:`call-${id}`,name:'list',arguments:{path:'src'}}],usage:{input:10,output:5,cachedInput:0,cacheCreation:0}};
+        } else {
+          final = { content: JSON.stringify(plan), usage: { input: 10, output: 20, cachedInput: 0, cacheCreation: 0 } };
+        }
       } else if (role === 'integrator') {
         final = { content: options.integratorContent || 'TEAM_RESULT', usage: { input: 5, output: 7, cachedInput: 0, cacheCreation: 0 } };
       } else if (role === (options.toolCallRole || 'implementer') && options.toolCall && !toolCallUsed) {
@@ -130,6 +146,11 @@ function makeFakeHost(options = {}) {
     }
     if (method === 'host.model.close') return { ok: true };
     if (method === 'host.tools.execute') {
+      if (options.hangPlannerTool && params.name === 'list' && !state.plannerToolHung) {
+        state.plannerToolHung = true;
+        if (!state.plannerToolSignaled) { state.plannerToolSignaled = true; workerReadStarted(); }
+        await new Promise(resolve => { state.finishPlannerTool = resolve; });
+      }
       if (options.largeReadResult && params.name === 'readFile') {
         return { status: 'success', data: { content: 'x'.repeat(200000), path: params.arguments.path || 'ok', total_lines: 9000, start_line: 1, end_line: 2000, read_lines: 2000, truncated: true } };
       }
@@ -155,7 +176,7 @@ function makeFakeHost(options = {}) {
     return createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir, modelPool });
   }
 
-  return { hostCall, emitWorkflowEvent, handlers, events, calls, state, workerReadStartedPromise, finishWorkerRead, get holdFirstWorker() { return holdFirstWorker; } };
+  return { hostCall, emitWorkflowEvent, handlers, events, calls, state, workerReadStartedPromise, finishWorkerRead, finishPlannerTool: () => state.finishPlannerTool?.(), get holdFirstWorker() { return holdFirstWorker; } };
 }
 
 async function collect(generator) {
@@ -177,6 +198,24 @@ function request(overrides = {}) {
 }
 
 async function testTaskGraphValidation() {
+  const host = makeFakeHost();
+  const args = request({userRequest: '继续', turnId: 'second24'});
+  for (const workflowState of [undefined,
+    {status:'paused', goal:'继续', pauseReason:'execution_budget', tasks:[]}]) {
+    const result = await collect(host.handlers()['wf.startTurn']({...args, workflowState}));
+    const end = result.events.at(-1);
+    assert.equal(end.workflowState.status, 'blocked');
+    assert.equal(end.workflowState.errorCode, 'NO_RESUMABLE_TASK');
+    assert.match(end.content, /任务目标/);
+  }
+  assert.equal(host.calls.some(c => c.method.startsWith('host.model.') || c.method === 'host.fs.write'), false);
+  const saved = await require('../src/checkpoints.cjs').saveCheckpoint(host.hostCall, args.workspacePath, args.sessionId, {
+    schemaVersion: 1, sessionId: args.sessionId, turnId: 'first24', goal: 'D24', tasks: [], status: 'paused', pauseReason: 'execution_budget',
+    teamChat: {enabled: false, preChatEnabled: false, maxRounds: 4}
+  });
+  assert.equal(saved.persisted, true);
+  const restored = (await collect(host.handlers()['wf.startTurn']({...args, userRequest:'D24', relayTurnId:'first24'}))).events.at(-1).workflowState;
+  assert.deepEqual([restored.goal, restored.teamChat.enabled, restored.teamChat.preChatEnabled, restored.teamChat.maxRounds], ['D24', false, false, 4]);
   assert.equal(parseJsonObject('```json\n{"tasks":[]}\n```').tasks.length, 0);
   assert.throws(() => validateTaskGraph([{ id: 'x', role: 'reviewer', title: 'x', instruction: 'x', acceptance: 'x', dependsOn: ['missing'] }]), /未知任务/);
   assert.throws(() => validateTaskGraph([
@@ -272,21 +311,21 @@ async function testCompleteWorkflow() {
     .map(call => String(call.params.messages?.[0]?.content || ''));
   assert.equal(coordinatorPrompts.length, 2);
   assert.match(coordinatorPrompts[1], /任务依赖回路为：任务图包含循环依赖：first -> second -> first/);
-  const fake = makeFakeHost({ plan: { tasks: [{ id: 'research', role: 'researcher', title: 'Read sources', instruction: 'Read sources', dependsOn: [], writeScope: [], acceptance: 'Evidence exists' }] } });
+  const fake = makeFakeHost({ groupChatProtocol:true, plan: { tasks: [{ id: 'research', role: 'researcher', title: 'Read sources', instruction: 'Read sources', dependsOn: [], writeScope: [], acceptance: 'Evidence exists' }] } });
   const handlers = fake.handlers();
   const result = await collect(handlers['wf.startTurn'](request()));
   assert.equal(result.events.at(-1).type, 'completed');
-  assert.equal(result.events.at(-1).workflowState.status, 'completed');
-  assert.equal(result.events.some(event => event.type === 'tool.finished' && event.toolName === 'local.teamwork:researcher'), true);
+  assert.equal(result.events.at(-1).workflowState.status, 'completed',JSON.stringify(result.events.at(-1).workflowState));
+  assert.equal(result.events.some(event => event.type === 'tool.finished' && event.toolName === 'qwq416.teamwork:researcher'), true);
   assert.equal(result.events.at(-1).workflowState.tasks.find(task => task.id === 'research').result.includes('RESEARCHER_DONE'), true);
   assert.equal(result.events.at(-1).workflowState.tasks.find(task => task.id === 'research').evidence[0], 'mock tool result');
   assert.match(fake.state.integratorPrompt, /任务结果与证据/);
   assert.match(fake.state.integratorPrompt, /工作区根路径/);
   assert.match(fake.state.integratorPrompt, /mock tool result/);
   const reviewerStart = fake.calls.find(call => call.method === 'host.model.start' && /团队工作流中的 reviewer/.test(call.params.systemPrompt || ''));
-  assert.match(reviewerStart.params.messages[0].content, /mock tool result/);
-  assert.match(reviewerStart.params.messages[0].content, /evidence/);
-  assert.equal(result.events.some(event => event.type === 'tool.started' && event.toolName === 'local.teamwork:researcher'), true);
+  assert.match(reviewerStart.params.messages[0].content, /群聊协作规范与输出格式/);
+  assert.match(reviewerStart.params.messages[0].content, /当前会议状态/);
+  assert.equal(result.events.some(event => event.type === 'tool.started' && event.toolName === 'qwq416.teamwork:researcher'), true);
 
   const conflictFake = makeFakeHost({
     integratorContent: '读取证据不存在，id 与 version 都没有证据支持。',
@@ -392,14 +431,33 @@ async function testModelPoolAssignmentAndFailover() {
   const fake = makeFakeHost({ failModels: { m1: 1 }, failModelRole: 'researcher', plan: { tasks: [
     { id: 'research', role: 'researcher', title: 'Read sources', instruction: 'Read sources', dependsOn: [], writeScope: [], acceptance: 'Evidence exists' }
   ] } });
-  const result = await collect(fake.handlers(modelPool)['wf.startTurn'](request({ providerId: undefined, model: undefined })));
+  const result = await collect(fake.handlers(modelPool)['wf.startTurn'](request({ providerId: undefined, model: undefined,preChat:false,enableTeamChat:false })));
   assert.equal(result.events.at(-1).workflowState.status, 'completed');
-  const created = fake.calls.filter(call => call.method === 'host.model.create').map(call => call.params.model);
+  const created = fake.calls.filter(call => call.method === 'host.model.create' && String(call.params.systemPrompt).includes('团队工作流中的 researcher')).map(call => call.params.model);
   assert(created.includes('m2'));
   assert(created.filter(model => model === 'm1').length >= 1);
   const assignments = result.events.at(-1).workflowState.modelAssignments;
   assert.equal(assignments.researcher.model, 'm2');
+  assert.deepEqual(created.filter(model => ['m1','m2'].includes(model)).slice(0,2),['m1','m2']);
   assert.equal(assignments.researcher.failedModels.includes('p1:m1'), true);
+
+  const retryPool = poolModule.normalizePool({ modelPool: [
+    {providerId:'p1',model:'m1',enabled:true,priority:90,roles:[]},
+    {providerId:'p1',model:'m2',enabled:true,priority:80,roles:[]},
+    {providerId:'p1',model:'m3',enabled:true,priority:70,roles:[]},
+    {providerId:'p1',model:'m4',enabled:true,priority:60,roles:[]}
+  ],fallbackEnabled:true,maxModelSwitches:2});
+  const retryCatalog=retryPool.modelPool.map(entry=>({providerId:'p1',id:entry.model,contextTokens:128000,supportsTools:true,supportsVision:false,supportsReasoning:true}));
+  const retryModels={...modelPool,loadPool:async()=>retryPool,modelCatalog:async()=>({catalog:retryCatalog})};
+  const retryFake=makeFakeHost({failModels:{m1:1,m2:1,m3:1},failModelRole:'researcher',plan:{tasks:[
+    {id:'retry-research',role:'researcher',title:'Retry after pool fallthrough',instruction:'Retry research using a fresh selection window',dependsOn:[],writeScope:[],acceptance:'Research passes'}
+  ]}});
+  const retried=await collect(retryFake.handlers(retryModels)['wf.startTurn'](request({turnId:'fresh-model-window',providerId:undefined,model:undefined,preChat:false,enableTeamChat:false})));
+  const retryState=retried.events.at(-1).workflowState;
+  assert.equal(retryState.status,'completed',JSON.stringify(retryState));
+  const retryCreated=retryFake.calls.filter(call=>call.method==='host.model.create' && String(call.params.systemPrompt).includes('团队工作流中的 researcher')).map(call=>call.params.model);
+  assert.deepEqual(retryCreated.filter(name=>['m1','m2','m3','m4'].includes(name)),['m1','m2','m3','m4']);
+  assert.equal(retryState.modelAssignments.researcher.model,'m4');
 
   const pinnedPool = poolModule.normalizePool({ modelPool: [
     { providerId: 'p1', model: 'm1', enabled: true, priority: 50, roles: [] },
@@ -439,10 +497,24 @@ async function testModelPoolAssignmentAndFailover() {
     markSuccess: poolModule.markSuccess
   };
   const exhaustedFake = makeFakeHost({ failModels: { m1: 1, m2: 1 }, failModelRole: 'coordinator' });
-  await assert.rejects(
-    exhaustedFake.handlers(exhaustedModelPool)['team.chat']({ topic: '模型故障切换耗尽', participants: ['coordinator', 'researcher'], maxRounds: 2 }),
-    error => error.code === 'MODEL_UNAVAILABLE' && error.message === 'simulated model failure: m2'
-  );
+  const recoveredChat = await exhaustedFake.handlers(exhaustedModelPool)['team.chat']({ topic: '模型冷却后恢复', participants: ['coordinator', 'researcher'], maxRounds: 2 });
+  assert.equal(recoveredChat.ok, true, JSON.stringify(recoveredChat));
+  assert.notEqual(recoveredChat.status, 'blocked');
+  assert(recoveredChat.events.some(event => String(event.chunk).includes('冷却期')));
+  assert(recoveredChat.modelAssignments.coordinator.model === 'm1' || recoveredChat.modelAssignments.coordinator.model === 'm2');
+
+  const cooldownPool = poolModule.normalizePool({modelPool:[
+    {providerId:'p1',model:'planner',enabled:true,priority:95,contextTokens:128000,supportsTools:true,roles:['coordinator']},
+    {providerId:'p1',model:'cool',enabled:true,priority:90,contextTokens:128000,supportsTools:true,roles:['researcher'],cooldownUntil:Date.now()+3000},
+    {providerId:'p1',model:'warm',enabled:true,priority:80,contextTokens:128000,supportsTools:true,roles:['researcher'],cooldownUntil:Date.now()+3000}
+  ],fallbackEnabled:true,maxModelSwitches:2});
+  const cooldownModule={...modelPool,loadPool:async()=>cooldownPool,modelCatalog:async()=>({catalog:cooldownPool.modelPool.map(item=>({providerId:'p1',id:item.model,contextTokens:128000,supportsTools:true,supportsVision:false,supportsReasoning:true}))})};
+  const cooldownFake=makeFakeHost({plan:{tasks:[{id:'cooldown',role:'researcher',title:'Wait for cooled model',instruction:'Use the eligible candidate',dependsOn:[],writeScope:[],acceptance:'Candidate selected'}]}});
+  const cooldownRun=await collect(cooldownFake.handlers(cooldownModule)['wf.startTurn'](request({turnId:'cooldown-budget',executionBudgetMs:1000,preChat:false,enableTeamChat:false,providerId:undefined,model:undefined})));
+  const cooldownState=cooldownRun.events.at(-1).workflowState;
+  assert.equal(cooldownState.status,'paused',JSON.stringify(cooldownState));
+  assert.equal(cooldownState.pauseReason,'execution_budget');
+  assert.equal(cooldownState.tasks[0].status,'ready');
 }
 
 async function testSessionConcurrencyGuard() {
@@ -459,11 +531,15 @@ async function testSessionConcurrencyGuard() {
 
 async function testContinuationAndCancellation() {
   const first = makeFakeHost({ plan: { tasks: [{ id: 'research', role: 'researcher', title: 'Read sources', instruction: 'Read sources', dependsOn: [], writeScope: [], acceptance: 'Evidence exists' }] } });
-  const initial = await collect(first.handlers()['wf.startTurn'](request()));
+  const initial = await collect(first.handlers()['wf.startTurn'](request({preChat:false,enableTeamChat:false})));
   const state = initial.events.at(-1).workflowState;
+  const before = first.calls.length;
   const resumed = await collect(first.handlers()['wf.startTurn'](request({ userRequest: '继续', workflowState: state, turnId: 'turn-2' })));
   assert.equal(resumed.events.at(-1).type, 'completed');
-  assert.equal(resumed.events.at(-1).workflowState.status, 'completed');
+  assert.equal(state.status, 'completed');
+  assert.equal(resumed.events.at(-1).workflowState.status, 'blocked');
+  assert.match(resumed.events.at(-1).content, /任务目标/);
+  assert.equal(first.calls.length, before);
 
   const fake = makeFakeHost({ cancelWhenWorkerReads: true, plan: { tasks: [{ id: 'research', role: 'researcher', title: 'Long read', instruction: 'Read slowly', dependsOn: [], writeScope: [], acceptance: 'Read complete' }] } });
   const cancelHandlers = fake.handlers();
@@ -491,7 +567,47 @@ async function testContinuationAndCancellation() {
   assert.equal(budgetState.pauseReason, 'execution_budget');
   assert.equal(budgetState.checkpoint.persisted, true);
   assert.equal(budgetState.tasks.find(task => task.id === 'research').status, 'ready');
+  assert.equal(budgetState.tasks.find(task => task.id === 'research').relayExcludedModel, 'p1:m1');
+  const relayReloaded = await require('../src/checkpoints.cjs').loadCheckpoint(budgetFake.hostCall, path.join(__dirname, 'fixture'), 'session-1');
+  assert.equal(relayReloaded.tasks.find(task => task.id === 'research').relayExcludedModel, 'p1:m1');
+  const excludedPool = require('../src/model-pool.cjs').normalizePool({modelPool:[
+    {providerId:'p1',model:'m1',enabled:true,priority:90,roles:[]},{providerId:'p1',model:'m2',enabled:true,priority:80,roles:[]}
+  ],fallbackEnabled:true,maxModelSwitches:2});
+  const excludedCatalog = excludedPool.modelPool.map(entry=>({providerId:entry.providerId,id:entry.model,contextTokens:128000,supportsTools:true,supportsVision:false,supportsReasoning:true}));
+  assert.equal(require('../src/model-pool.cjs').chooseModel('researcher', excludedPool, excludedCatalog, null, Date.now(), {excludeModels:[relayReloaded.tasks[0].relayExcludedModel]}).model, 'm2');
   assert(budgetResult.events.at(-1).content.includes('已保存当前进度'), JSON.stringify(budgetResult.events.slice(-4)));
+
+  const plannerToolFake=makeFakeHost({hangPlannerTool:true,coordinatorToolThenPlan:true,plan:{tasks:[{id:'research-plan-resume',role:'researcher',title:'Research after planner inspection',instruction:'Read metadata',dependsOn:[],writeScope:[],acceptance:'A plan task is created'}]}});
+  const plannerSliceRun=collect(plannerToolFake.handlers()['wf.startTurn'](request({turnId:'plan-tool-slice',executionBudgetMs:1000,preChat:false,enableTeamChat:false,providerId:undefined,model:undefined})));
+  await plannerToolFake.workerReadStartedPromise;
+  await new Promise(resolve=>setTimeout(resolve,1100));
+  plannerToolFake.finishPlannerTool();
+  const plannerSliceResult=await plannerSliceRun;
+  const planState=plannerSliceResult.events.at(-1).workflowState;
+  assert.equal(planState.status,'paused',JSON.stringify(planState));
+  assert.equal(planState.tasks.length,0);
+  const continuedPlan=await collect(plannerToolFake.handlers()['wf.startTurn'](request({turnId:'plan-tool-resumed',userRequest:planState.goal,relayTurnId:planState.turnId,executionBudgetMs:105000,preChat:false,enableTeamChat:false,providerId:undefined,model:undefined})));
+  assert.notEqual(continuedPlan.events.at(-1).workflowState.errorCode,'PLAN_INVALID',JSON.stringify(continuedPlan.events.at(-1).workflowState));
+  assert.equal(continuedPlan.events.at(-1).workflowState.tasks.some(task=>task.id==='research-plan-resume'),true,JSON.stringify(continuedPlan.events.at(-1).workflowState));
+
+  const preChatFake=makeFakeHost({groupChatProtocol:true,hangGroupChatMethod:'host.model.start',hangGroupChatRole:'researcher',plan:{tasks:[{id:'prechat-resume-research',role:'researcher',title:'Research after discussion',instruction:'Proceed after restored discussion',dependsOn:[],writeScope:[],acceptance:'Task completed'}]}});
+  const preChatSlice=collect(preChatFake.handlers()['wf.startTurn'](request({turnId:'prechat-slice',executionBudgetMs:1000,preChat:true,enableTeamChat:true,providerId:undefined,model:undefined})));
+  await preChatFake.workerReadStartedPromise;
+  await new Promise(resolve=>setTimeout(resolve,1050));
+  const preChatFirst=await preChatSlice;
+  const preChatState=preChatFirst.events.at(-1).workflowState;
+  assert.equal(preChatState.status,'paused',JSON.stringify(preChatState));
+  assert.equal(preChatState.preChatCompleted,false);
+  assert.equal(preChatState.teamChat.discussionState.status,'PAUSED');
+  assert.equal(preChatState.teamChat.discussionState.round,1);
+  assert.equal(preChatState.teamChat.discussionState.messages[0].from,'coordinator');
+  const preChatContinued=await collect(preChatFake.handlers()['wf.startTurn'](request({turnId:'prechat-resumed',userRequest:preChatState.goal,relayTurnId:preChatState.turnId,executionBudgetMs:105000,preChat:true,enableTeamChat:true,providerId:undefined,model:undefined})));
+  const preChatFinal=preChatContinued.events.at(-1).workflowState;
+  assert.equal(preChatFinal.status,'paused',JSON.stringify(preChatFinal));
+  assert.equal(preChatFinal.preChatCompleted,false,JSON.stringify(preChatFinal));
+  assert.equal(preChatFinal.teamChat.discussion.status,'FORCED_STOP',JSON.stringify(preChatFinal.teamChat.discussion));
+  assert.equal(preChatFinal.teamChat.discussionState.round,8);
+  assert.equal(preChatFinal.tasks.some(task=>task.id==='prechat-resume-research'),true);
 
   const hungReadFake = makeFakeHost({ hangWorkerRead: true, plan: { tasks: [{ id: 'research', role: 'researcher', title: 'Hung read', instruction: 'Read slowly', dependsOn: [], writeScope: [], acceptance: 'Read complete' }] } });
   const hungReadHandlers = hungReadFake.handlers();
@@ -523,6 +639,9 @@ async function testContinuationAndCancellation() {
     assert.equal(hungRpcState.status, 'paused');
     assert.equal(hungRpcState.pauseReason, 'execution_budget');
     assert.equal(hungRpcState.checkpoint.persisted, true);
+    assert.equal(hungRpcState.planError, undefined);
+    assert.equal(hungRpcState.errorCode, undefined);
+    assert.equal(hungRpcState.error, undefined);
     if (method === 'host.model.start') assert(hungRpcFake.calls.some(call => call.method === 'host.model.close'));
   }
   console.log('PASS budget expiry interrupts pending startup/model RPCs and persists checkpoint where initialized');

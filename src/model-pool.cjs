@@ -100,13 +100,16 @@ function normalizePool(raw) {
   }
   const maxSwitches = finiteNumber(source.maxModelSwitches, 2);
   const chatMaxRounds = finiteNumber(source.chatMaxRounds, DEFAULT_CHAT_MAX_ROUNDS);
+  const normalizedChatMaxRounds = Math.floor(chatMaxRounds);
   return {
     modelPool: [...merged.values()].slice(0, 64),
     fallbackEnabled: source.fallbackEnabled !== false,
     maxModelSwitches: Math.max(0, Math.min(5, Math.floor(maxSwitches))),
     teamChatEnabled: source.teamChatEnabled !== false,
     preChatEnabled: source.preChatEnabled !== false,
-    chatMaxRounds: Math.max(2, Math.min(24, Math.floor(chatMaxRounds))),
+    chatMaxRounds: normalizedChatMaxRounds === 0
+      ? 0
+      : Math.max(2, Math.min(10000, normalizedChatMaxRounds)),
     assignments,
     updatedAt: normalizedString(source.updatedAt, 64)
   };
@@ -215,8 +218,9 @@ function candidatesForRole(role, pool, catalog, now = Date.now(), options = {}) 
 function chooseModel(role, pool, catalog, previous, now = Date.now(), options = {}) {
   const failed = new Set(Array.isArray(previous?.failedModels) ? previous.failedModels.filter(item => typeof item === 'string') : []);
   const maxSwitches = pool.fallbackEnabled === false ? 0 : pool.maxModelSwitches;
+  const excluded = new Set(Array.isArray(options.excludeModels) ? options.excludeModels.filter(item => typeof item === 'string') : []);
   const candidates = failed.size > maxSwitches ? [] : candidatesForRole(role, pool, catalog, now, options)
-    .filter(item => !failed.has(`${item.entry.providerId}:${item.entry.model}`));
+    .filter(item => !failed.has(`${item.entry.providerId}:${item.entry.model}`) && !excluded.has(`${item.entry.providerId}:${item.entry.model}`));
   const priorKey = previous && typeof previous === 'object' ? `${previous.providerId}:${previous.model}` : '';
   const prior = previous && !failed.has(priorKey) ? candidates.find(item => `${item.entry.providerId}:${item.entry.model}` === priorKey) : null;
   const selected = prior || candidates[0];

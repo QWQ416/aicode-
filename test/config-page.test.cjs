@@ -98,6 +98,9 @@ async function runPage(failingProvider = false) {
   assert.equal(payload.preChatEnabled,false);
   assert.equal(payload.teamChatEnabled,true);
   assert.equal(payload.chatMaxRounds,12);
+  ok.elements.get('#chatMaxRounds').value='0';
+  await ok.elements.get('#save').onclick();
+  assert.equal(ok.savedPayloads[1].chatMaxRounds,0);
   assert.equal(ok.elements.get('#status').textContent,'配置已保存');
   const partial=await runPage(true);
   assert.match(partial.elements.get('#rows').innerHTML,/model-tools/);

@@ -7,7 +7,7 @@ description: 当复杂任务需要决定哪些角色参与、如何分批和何�
 
 ## 唯一执行入口
 
-主会话调用 `plugin__local_teamwork__team_run`。角色是插件进程内的工作单元，不使用宿主 `task`，不派发 `local.teamwork:<id>` 子代理。
+主会话调用 `plugin__qwq416_teamwork__team-run`。角色是插件进程内的工作单元，不使用宿主 `task`，不派发 `qwq416.teamwork:<id>` 子代理。
 
 ## 决策向量
 

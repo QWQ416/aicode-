@@ -440,6 +440,30 @@ function buildTaskPrompt(task, tasks, goal, workspacePath, attachments, teamChat
   ].filter(Boolean).join('\n\n');
 }
 
+function compactChatRelayState(state) {
+  return {
+    topic: safeString(state?.topic, 4000),
+    coordinator: safeString(state?.coordinator, 48) || 'coordinator',
+    participants: Array.isArray(state?.participants) ? state.participants.slice(0, 9) : [],
+    round: Math.max(0, Math.floor(Number(state?.round) || 0)),
+    proposalVersion: Math.max(0, Math.floor(Number(state?.proposalVersion) || 0)),
+    lastProposer: safeString(state?.lastProposer, 48) || null,
+    totalTokens: Math.max(0, Math.floor(Number(state?.totalTokens) || 0)),
+    status: safeString(state?.status, 32),
+    stopReason: safeString(state?.stopReason, 500),
+    messageCount: Array.isArray(state?.messages) ? state.messages.length : 0,
+    lastMessageId: safeString(state?.messages?.at(-1)?.id, 32),
+    speakerQueue: Array.isArray(state?.speakerQueue) ? state.speakerQueue.slice(0, 12) : [],
+    agreedAgents: Array.isArray(state?.agreedAgents) ? state.agreedAgents.slice(0, 9) : [],
+    finalResult: safeString(state?.finalResult, 500),
+    pendingNotice: safeString(state?.pendingNotice, 500)
+  };
+}
+
+function chatRelayCheckpointed(run, args) {
+  return Boolean(args.workspacePath && run.state.checkpoint?.persisted);
+}
+
 function compactResult(value) {
   const text = typeof value === 'string' ? value : JSON.stringify(value);
   return safeString(text || '', MAX_TASK_RESULT);
@@ -588,19 +612,49 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
   }
 
   async function runRoleTurn(options) {
-    let previous = options.previousAssignment || null;
+    let previous = options.previousAssignment && typeof options.previousAssignment === 'object'
+      ? { ...options.previousAssignment, failedModels: [] } : null;
     let switches = 0;
     let lastModelError = null;
+    let cooldownRetries = 0;
     while (true) {
       let config;
       try {
         const requestedProviderId = safeString(options.args.providerId, 200).trim();
         const requestedModel = safeString(options.args.model, 300).trim();
-        const modelOptions = requestedProviderId || requestedModel
-          ? { ...(options.modelOptions || {}), ...(requestedProviderId ? { providerId: requestedProviderId } : {}), ...(requestedModel ? { model: requestedModel } : {}), pinModel: true, requiresTools: false }
-          : (options.modelOptions || {});
+        const baseModelOptions = {...(options.modelOptions || {}),
+          ...(options.relayExcludedModel ? {excludeModels:[options.relayExcludedModel]} : {})};
+        const modelOptions = options.userPinnedModel && (requestedProviderId || requestedModel)
+          ? { ...baseModelOptions, ...(requestedProviderId ? { providerId: requestedProviderId } : {}), ...(requestedModel ? { model: requestedModel } : {}), pinModel: true, requiresTools: false }
+          : baseModelOptions;
         config = await loadModelConfig(options.role, options.args, previous, options.run, modelOptions);
       } catch (error) {
+        if (error?.code === 'MODEL_POOL_EMPTY' && !options.userPinnedModel && cooldownRetries < 3) {
+          const now = Date.now();
+          const cooldowns = (options.run.modelPool?.modelPool || []).filter(entry => entry.enabled && entry.cooldownUntil > now &&
+            (!entry.roles.length || entry.roles.includes(options.role)) &&
+            (!options.modelOptions?.requiresTools || entry.supportsTools) &&
+            (!options.modelOptions?.requiresVision || entry.supportsVision) &&
+            (!safeString(options.args.providerId, 200).trim() || entry.providerId === safeString(options.args.providerId, 200).trim()) &&
+            (!safeString(options.args.model, 300).trim() || entry.model === safeString(options.args.model, 300).trim()));
+          if (cooldowns.length) {
+            const waitMs = Math.max(50, Math.min(...cooldowns.map(entry => entry.cooldownUntil)) - now + 25);
+            const remainingBudget = options.run.budgetDeadline ? options.run.budgetDeadline - Date.now() - 250 : Infinity;
+            if (waitMs > remainingBudget) {
+              await options.run.cancelPromise;
+              throw new WorkflowError('团队工作流已取消', 'WORKFLOW_CANCELLED');
+            }
+            const waited = await Promise.race([new Promise(resolve => setTimeout(() => resolve(false), waitMs)),
+              options.run.cancelPromise]);
+            if (waited === options.run.cancelToken || options.run.cancelled) throw new WorkflowError('团队工作流已取消', 'WORKFLOW_CANCELLED');
+            cooldownRetries += 1;
+            switches = 0;
+            previous = previous ? {...previous, failedModels: []} : null;
+            options.onProgress?.({type:'tool.progress',callId:`model-cooldown-${options.role}`,toolName:'qwq416.teamwork:model-router',
+              chunk:`${options.role} 的候选模型处于冷却期，等待 ${waitMs}ms 后重新选择。`});
+            continue;
+          }
+        }
         if (['MODEL_POOL_EMPTY', 'MODEL_SELECTION_UNAVAILABLE'].includes(error?.code) && lastModelError) throw lastModelError;
         throw error;
       }
@@ -620,9 +674,9 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
         previous = { ...config, failedModels: [...failedModels] };
         if (options.task) options.task.modelAssignment = publicAssignment(previous);
         if (options.onAssignment) await options.onAssignment(options.task ? options.task.modelAssignment : publicAssignment(previous));
-        if (config.pinModel || !config.pool || switches >= config.pool.maxModelSwitches || config.pool.fallbackEnabled === false) throw error;
+        if (options.userPinnedModel || !config.pool || switches >= config.pool.maxModelSwitches || config.pool.fallbackEnabled === false) throw error;
         switches += 1;
-        options.onProgress?.({ type: 'tool.progress', callId: `model-switch-${options.messageId || options.role}`, toolName: 'local.teamwork:model-router',
+        options.onProgress?.({ type: 'tool.progress', callId: `model-switch-${options.messageId || options.role}`, toolName: 'qwq416.teamwork:model-router',
           chunk: `${options.role} 当前模型调用失败，切换到模型池内的下一候选（${switches}/${config.pool.maxModelSwitches}）。` });
       }
     }
@@ -640,7 +694,7 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
       ...existing,
       enabled: run.chatConfig?.teamChatEnabled !== false,
       preChatEnabled: run.chatConfig?.preChatEnabled !== false,
-      maxRounds: run.chatConfig?.chatMaxRounds || DEFAULT_MAX_ROUNDS,
+      maxRounds: run.chatConfig?.chatMaxRounds ?? DEFAULT_MAX_ROUNDS,
       messages: run.chatBus.toJSON()
     };
   }
@@ -1063,7 +1117,7 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
           if (toolError) throw toolError;
           const failed = result?.status && result.status !== 'success';
           const toolOutput = failed ? { error: result.message || result.code || result.status, code: result.code } : result?.data;
-          if (!failed && ['readFile', 'search', 'list', 'websearch', 'webfetch'].includes(toolName)) {
+          if (!failed && task && ['readFile', 'search', 'list', 'websearch', 'webfetch'].includes(toolName)) {
             task.toolEvidence = Array.isArray(task.toolEvidence) ? task.toolEvidence : [];
             task.toolEvidence.push(compactToolObservation(toolName, argsObject, toolOutput));
             if (task.toolEvidence.length > 12) task.toolEvidence.shift();
@@ -1094,7 +1148,7 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
         : '';
       const prompt = attempt === 0 ? basePrompt : `${basePrompt}\n\n上一次计划失败：${lastError?.message || '格式无效'}。${cycleHint}本次只输出一个完整 JSON 对象，首字符必须是 {，末字符必须是 }，不要输出解释。`;
       try {
-        const routed = await runRoleTurn({ role: 'coordinator', prompt, args, run, previousAssignment: previous,
+        const routed = await runRoleTurn({ role: 'coordinator', prompt, args, run, userPinnedModel: Boolean(args.providerId || args.model), previousAssignment: previous,
           modelOptions: { requiresVision: run.attachments.some(item => item.isImage) }, tools: availableToolsForRole('coordinator', allTools), onProgress: run.emit, messageId: `coordinator-${attempt + 1}`,
           onAssignment: async assignment => { run.state.modelAssignments.coordinator = assignment; await persistState(run, args); } });
         run.state.modelAssignments.coordinator = publicAssignment(routed.config);
@@ -1102,6 +1156,7 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
         const parsed = parseJsonObject(routed.output.content);
         return ensureQualityGates(validateTaskGraph(parsed.tasks));
       } catch (error) {
+        if (run.cancelled || error?.code === 'WORKFLOW_CANCELLED') throw error;
         lastError = error;
         run.state.planError = { attempt: attempt + 1, code: error.code || 'PLAN_INVALID', message: safeString(error.message || error, 1200) };
         await persistState(run, args).catch(() => {});
@@ -1117,10 +1172,10 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
     const participants = ['coordinator', ...new Set(tasks.map(task => task.role).filter(role => ROLE_NAMES.has(role)))];
     if (participants.length < 2) {
       run.state.preChatCompleted = true;
-      return;
+      return true;
     }
 
-    const maxRounds = run.chatConfig?.chatMaxRounds || DEFAULT_MAX_ROUNDS;
+    const maxRounds = run.chatConfig?.chatMaxRounds ?? DEFAULT_MAX_ROUNDS;
     const topic = [
       `用户目标：${run.state.goal}`,
       `已规划任务清单：\n${tasks.map(t => `- ${t.id} (${t.role}): ${t.title} | 依赖: ${t.dependsOn.join(',') || '无'} | 写入范围: ${t.writeScope.join(',') || '只读'} | 验收: ${t.acceptance}`).join('\n')}`,
@@ -1130,7 +1185,7 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
     yield {
       type: 'tool.started',
       callId: 'team-discussion',
-      toolName: 'local.teamwork:team-chat',
+      toolName: 'qwq416.teamwork:team-chat',
       arguments: { participants, maxRounds }
     };
 
@@ -1150,7 +1205,7 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
       bus: run.chatBus,
       limits: {
         maxRounds,
-        maxTotalTokens: DEFAULT_MAX_TOTAL_TOKENS
+        estimateBudget: false
       },
       invokeAgent: async ({ agentId, prompt, round }) => {
         const routed = await runRoleTurn({
@@ -1158,6 +1213,7 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
           prompt,
           args,
           run,
+          userPinnedModel: Boolean(args.providerId || args.model),
           previousAssignment: run.state.modelAssignments?.[agentId],
           modelOptions: { requiresVision: run.attachments.some(item => item.isImage) },
           tools: [],
@@ -1188,6 +1244,7 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
           enabled: run.chatConfig?.teamChatEnabled !== false,
           preChatEnabled: true,
           maxRounds,
+          discussionState: chatState,
           discussion: {
             status: chatState.status,
             rounds: chatState.round,
@@ -1238,6 +1295,27 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
     }
     await worker;
     if (fatalError) throw fatalError;
+    if (chatResult?.status !== 'CONSENSUS') {
+      run.state.preChatCompleted = false;
+      run.state.teamChat = {
+        ...(run.state.teamChat || {}),
+        enabled: run.chatConfig?.teamChatEnabled !== false,
+        preChatEnabled: true,
+        maxRounds,
+        discussionState: chatResult,
+        discussion: {
+          status: chatResult?.status || 'FORCED_STOP',
+          rounds: chatResult?.round || 0,
+          proposalVersion: chatResult?.proposalVersion || 0,
+          stopReason: chatResult?.stopReason || '',
+          participants,
+          summary: safeString(chatResult?.finalResult, 2500)
+        },
+        messages: run.chatBus.toJSON()
+      };
+      await persistState(run, args);
+      return false;
+    }
 
     run.state.preChatCompleted = true;
     run.state.teamChat = {
@@ -1245,6 +1323,7 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
       enabled: run.chatConfig?.teamChatEnabled !== false,
       preChatEnabled: true,
       maxRounds,
+      discussionState: null,
       discussion: {
         status: chatResult?.status || 'CONSENSUS',
         rounds: chatResult?.round || 0,
@@ -1260,16 +1339,17 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
     yield {
       type: 'tool.finished',
       callId: 'team-discussion',
-      toolName: 'local.teamwork:team-chat',
+      toolName: 'qwq416.teamwork:team-chat',
       status: 'success',
       result: safeString(chatResult?.finalResult || chatResult?.stopReason || '团队讨论会已完成', 1600)
     };
+    return true;
   }
 
   async function executeTask(task, state, args, run, modelConfig, allTools, resultSink, eventSink) {
     const startedAt = Date.now();
     const callId = `task-${task.id}`;
-    eventSink({ type: 'tool.started', callId, toolName: `local.teamwork:${task.role}`, arguments: { taskId: task.id, title: task.title } });
+    eventSink({ type: 'tool.started', callId, toolName: `qwq416.teamwork:${task.role}`, arguments: { taskId: task.id, title: task.title } });
     try {
       ensureRunActive(run);
       task.attempt += 1;
@@ -1281,10 +1361,10 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
         transcript: run.chatBus ? run.chatBus.formatTranscript(run.chatBus.getMessagesForRole(task.role, 12)) : ''
       };
       const prompt = buildTaskPrompt(task, state.tasks, state.goal, args.workspacePath, run.attachments, teamChatContext);
-      const routed = await runRoleTurn({ role: task.role, prompt, args, run, previousAssignment: task.modelAssignment || state.modelAssignments?.[task.role] || null,
+      const routed = await runRoleTurn({ role: task.role, prompt, args, run, userPinnedModel: Boolean(args.providerId || args.model), previousAssignment: task.modelAssignment || state.modelAssignments?.[task.role] || null,
         modelOptions: { requiresVision: run.attachments.some(item => item.isImage) }, tools: roleTools, task, messageId: task.id, allTools,
         onAssignment: async assignment => { state.modelAssignments = { ...(state.modelAssignments || {}), [task.role]: assignment }; await persistState(run, args); },
-        onProgress: event => eventSink({ ...event, toolName: event.toolName || `local.teamwork:${task.role}` }) });
+        relayExcludedModel: task.relayExcludedModel, onProgress: event => eventSink({ ...event, toolName: event.toolName || `qwq416.teamwork:${task.role}` }) });
       task.modelAssignment = publicAssignment(routed.config);
       state.modelAssignments = { ...(state.modelAssignments || {}), [task.role]: task.modelAssignment };
       const output = routed.output;
@@ -1303,14 +1383,14 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
       task.toolEvidence = evidence.filter(item => typeof item === 'string' && item.includes('"tool"'));
       resultSink[task.id] = { ok: outcome.outcome === 'pass', code: outcome.outcome === 'blocked' ? 'OUTCOME_BLOCKED' : '', result: outcome.summary, evidence,
         changedFiles: outcome.changedFiles, nextAction: outcome.nextAction, usage: output.usage };
-      eventSink({ type: 'tool.finished', callId, toolName: `local.teamwork:${task.role}`, status: outcome.outcome === 'pass' ? 'success' : 'error',
+      eventSink({ type: 'tool.finished', callId, toolName: `qwq416.teamwork:${task.role}`, status: outcome.outcome === 'pass' ? 'success' : 'error',
         result: safeString(outcome.summary, 1600), error: outcome.outcome === 'blocked' ? safeString(outcome.nextAction || '验收未通过', 1000) : undefined,
         durationMs: Date.now() - startedAt });
     } catch (error) {
       const preservedEvidence = Array.isArray(task.toolEvidence) ? task.toolEvidence.slice(-20) : [];
       resultSink[task.id] = { ok: false, error: safeString(error.message || error, 1200), code: error.code || 'WORKFLOW_FAILED', evidence: preservedEvidence,
         changedFiles: [], nextAction: '恢复后从已记录的工具证据继续' };
-      eventSink({ type: 'tool.finished', callId, toolName: `local.teamwork:${task.role}`, status: 'error',
+      eventSink({ type: 'tool.finished', callId, toolName: `qwq416.teamwork:${task.role}`, status: 'error',
         error: safeString(error.message || error, 1000), durationMs: Date.now() - startedAt });
     }
   }
@@ -1369,6 +1449,7 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
     const requestedBudget = Number(args.executionBudgetMs) || DEFAULT_EXECUTION_BUDGET_MS;
     if (Number.isFinite(requestedBudget) && requestedBudget > 0) {
       const budget = Math.min(MAX_EXECUTION_BUDGET_MS, Math.max(1000, Math.floor(requestedBudget)));
+      run.budgetDeadline = Date.now() + budget;
       run.budgetTimer = setTimeout(() => {
         run.budgetExpired = true;
         cancelTurn(args).catch(() => {});
@@ -1377,9 +1458,23 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
     try {
       if (!safeString(args.turnId, 200) || !safeString(args.sessionId, 200)) throw new WorkflowError('工作流请求缺少 sessionId 或 turnId', 'TURN_INVALID');
       const runHostCall = (method, params) => cancellableHostCall(method, params, run);
-      const persisted = await loadCheckpoint(runHostCall, args.workspacePath, args.sessionId);
-      const supplied = args.workflowState && typeof args.workflowState === 'object' ? args.workflowState : null;
-      const previous = supplied || (!args.userRequest.trim() ? persisted : null);
+      const resumeCommand = /^(?:继续|继续做|接着做|接着|恢复|续跑|resume|continue|keep going)[。.!！]?$/i;
+      const control = resumeCommand.test(args.userRequest.trim());
+      const continuing = Boolean(args.relayTurnId);
+      const previous = continuing ? await loadCheckpoint(runHostCall, args.workspacePath, args.sessionId) : null;
+      const goal = typeof previous?.goal === 'string' ? previous.goal.trim() : '';
+      const resumePlanning = continuing && previous?.status === 'paused' && previous?.pauseReason === 'execution_budget' &&
+        Array.isArray(previous.tasks) && previous.tasks.length === 0;
+      const resume = continuing && stateHasPendingTasks(previous);
+      const resumeDiscussion = resumePlanning && previous?.teamChat?.discussionState?.status === 'PAUSED';
+      if ((control && !continuing) || (continuing && (!goal || goal !== args.userRequest.trim() || previous?.sessionId !== args.sessionId ||
+          previous?.turnId !== args.relayTurnId || previous?.status !== 'paused' || previous?.pauseReason !== 'execution_budget' || !(resumePlanning || resume)))) {
+        const content = control ? '请直接描述任务目标。' : '分段检查点已失效或与当前任务不匹配，已停止调度。';
+        Object.assign(run.state, {status: 'blocked', goal: '', errorCode: 'NO_RESUMABLE_TASK', error: content, nextAction: content});
+        yield { type: 'assistant.message', content };
+        yield { type: 'completed', content, workflowState: run.state };
+        return { workflowState: run.state };
+      }
       run.attachments = await readTurnAttachments(args, runHostCall);
       const explicitModelOptions = args.providerId || args.model
         ? { providerId: safeString(args.providerId, 200).trim(), model: safeString(args.model, 300).trim(), pinModel: true }
@@ -1389,14 +1484,21 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
       run.chatConfig = resolveTeamChatConfig(args, run.modelPool);
       const toolsResult = await runHostCall('host.tools.list', { includeSchema: true });
       const allTools = Array.isArray(toolsResult?.tools) ? toolsResult.tools : [];
-      const continuing = continuationRequested(args.userRequest) || Boolean(persisted && !supplied);
-      const resumePlanning = continuing && previous?.status === 'paused' && previous?.pauseReason === 'execution_budget' &&
-        Array.isArray(previous.tasks) && previous.tasks.length === 0;
-      const resume = continuing && stateHasPendingTasks(previous);
+      if ((resume || resumePlanning) && previous.teamChat) {
+        run.chatConfig = resolveTeamChatConfig({
+          enableTeamChat: args.enableTeamChat ?? previous.teamChat.enabled,
+          preChat: args.preChat ?? previous.teamChat.preChatEnabled,
+          chatMaxRounds: args.chatMaxRounds ?? previous.teamChat.maxRounds
+        }, run.modelPool);
+      }
       let tasks;
       let resumeFinalization = false;
       if (resume) {
         run.state = JSON.parse(JSON.stringify(previous));
+        if (run.state.teamChat) Object.assign(run.state.teamChat, {
+          enabled: run.chatConfig.teamChatEnabled, preChatEnabled: run.chatConfig.preChatEnabled, maxRounds: run.chatConfig.chatMaxRounds
+        });
+        delete run.state.pauseReason;
         run.chatBus = new TeamChatBus(run.state.teamChat?.messages || []);
         resumeFinalization = previous.finalizationPending === true;
         tasks = validateTaskGraph(run.state.tasks, true);
@@ -1409,6 +1511,7 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
           task.changedFiles = Array.isArray(old.changedFiles) ? old.changedFiles.map(item => safeString(item, 500)).slice(0, 30) : [];
           task.nextAction = safeString(old.nextAction, 1000);
           task.modelAssignment = old.modelAssignment && typeof old.modelAssignment === 'object' ? old.modelAssignment : null;
+          task.relayExcludedModel = safeString(old.relayExcludedModel, 500);
           task.error = safeString(old.error, 1200);
         }
         run.state.tasks = tasks;
@@ -1417,14 +1520,14 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
         if (!run.state.modelAssignments.coordinator) run.state.modelAssignments.coordinator = publicAssignment(modelConfig);
         run.state.status = 'running';
         run.state.goal = safeString(previous.goal, 6000);
-        yield { type: 'tool.progress', callId: 'team-resume', toolName: 'local.teamwork:resumer', chunk: '从上次检查点恢复未完成任务与团队对话记录。' };
+        yield { type: 'tool.progress', callId: 'team-resume', toolName: 'qwq416.teamwork:resumer', chunk: '从上次检查点恢复未完成任务与团队对话记录。' };
       } else {
         run.chatBus = new TeamChatBus();
         run.state = {
           schemaVersion: VERSION, status: 'planning', goal: safeString(resumePlanning ? previous.goal : args.userRequest, 6000),
           tasks: [], modelAssignments: { coordinator: publicAssignment(modelConfig) },
           preChatCompleted: false,
-          teamChat: {
+          teamChat: resumeDiscussion ? JSON.parse(JSON.stringify(previous.teamChat)) : {
             enabled: run.chatConfig.teamChatEnabled,
             preChatEnabled: run.chatConfig.preChatEnabled,
             maxRounds: run.chatConfig.chatMaxRounds,
@@ -1432,20 +1535,33 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
           },
           updatedAt: new Date().toISOString(), providerId: modelConfig.providerId, model: modelConfig.model
         };
-        yield { type: 'tool.started', callId: 'team-plan', toolName: 'local.teamwork:coordinator', arguments: { goal: run.state.goal } };
+        yield { type: 'tool.started', callId: 'team-plan', toolName: 'qwq416.teamwork:coordinator', arguments: { goal: run.state.goal } };
         tasks = await loadAgentPlan(resumePlanning ? { ...args, userRequest: run.state.goal } : args, run, modelConfig, allTools);
         run.state.tasks = tasks;
         run.state.status = 'running';
         run.state.planCreatedAt = new Date().toISOString();
         const checkpoint = await persistState(run, args);
         yield { type: 'tool.progress', callId: 'team-checkpoint', toolName: 'writeFile', chunk: checkpoint.persisted ? '任务图检查点已保存。' : `检查点未持久化：${checkpoint.reason || 'workspace unavailable'}` };
-        yield { type: 'tool.finished', callId: 'team-plan', toolName: 'local.teamwork:coordinator', status: 'success',
+        yield { type: 'tool.finished', callId: 'team-plan', toolName: 'qwq416.teamwork:coordinator', status: 'success',
           result: tasks.map(task => `${task.id}:${task.role}:${task.title}`).join('\n') };
       }
 
       if (!resumeFinalization && run.chatConfig.preChatEnabled && !run.state.preChatCompleted) {
-        for await (const event of runPreTaskDiscussion(tasks, args, run, allTools)) {
-          yield event;
+        const discussion = runPreTaskDiscussion(tasks, args, run, allTools);
+        let discussionCompleted = false;
+        while (true) {
+          const item = await discussion.next();
+          if (item.done) { discussionCompleted = item.value === true; break; }
+          yield item.value;
+        }
+        if (!discussionCompleted) {
+          run.state.status = 'paused';
+          run.state.pauseReason = run.budgetExpired ? 'execution_budget' : 'discussion_incomplete';
+          await persistState(run, args);
+          const content = run.budgetExpired ? '本段已保存当前进度。' : '讨论未形成共识，检查点已保存。';
+          yield {type:'assistant.message',content};
+          yield {type:'completed',content,workflowState:run.state};
+          return {workflowState:run.state};
         }
       }
 
@@ -1467,7 +1583,7 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
         run.state.updatedAt = new Date().toISOString();
         run.state.tasks = tasks;
         await persistState(run, args);
-        yield { type: 'tool.progress', callId: 'team-scheduler', toolName: 'local.teamwork:coordinator',
+        yield { type: 'tool.progress', callId: 'team-scheduler', toolName: 'qwq416.teamwork:coordinator',
           chunk: `开始批次：${batch.map(task => `${ROLE_LABELS[task.role]} ${task.title}`).join('、')}` };
         const results = Object.create(null);
         for await (const event of runBatch(batch, run.state, args, run, modelConfig, allTools, results)) yield event;
@@ -1483,6 +1599,9 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
           } else if (run.cancelled) {
             task.status = 'ready';
             task.attempt = Math.max(0, task.attempt - 1);
+            if (run.budgetExpired && task.modelAssignment?.providerId && task.modelAssignment?.model) {
+              task.relayExcludedModel = `${task.modelAssignment.providerId}:${task.modelAssignment.model}`;
+            }
             task.error = safeString(result?.error || '等待继续', 1200);
           } else {
             const terminalFailure = ['OUTCOME_BLOCKED', 'OUTCOME_INVALID', 'ROLE_TOOL_DENIED', 'WRITE_SCOPE_DENIED', 'MODEL_OUTPUT_TRUNCATED', 'MODEL_POOL_EMPTY'].includes(result?.code);
@@ -1506,8 +1625,8 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
         run.state.updatedAt = new Date().toISOString();
         await persistState(run, args);
         const content = run.budgetExpired
-          ? '本轮达到执行时限，已保存当前进度；再次发送“继续”可从检查点恢复。'
-          : '团队工作流已暂停。已完成结果和未完成任务已写入工作流状态；再次发送“继续”可从未完成任务恢复。';
+          ? (run.state.checkpoint?.persisted ? '本段已保存当前进度。' : '本段结束，检查点保存失败。')
+          : '团队工作流已停止。';
         yield { type: 'assistant.message', content };
         yield { type: 'completed', content, workflowState: run.state };
         return { workflowState: run.state };
@@ -1528,7 +1647,7 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
         `任务结果与证据：\n${JSON.stringify(tasks.map(task => ({ id: task.id, role: task.role, title: task.title, status: task.status, acceptance: task.acceptance, result: safeString(task.result, 1800), evidence: Array.isArray(task.evidence) ? task.evidence.map(item => safeString(item, 1000)).slice(0, 20) : [], changedFiles: Array.isArray(task.changedFiles) ? task.changedFiles.map(item => safeString(item, 500)).slice(0, 30) : [], error: safeString(task.error, 800) })))}`,
         incomplete.length ? '存在未完成任务。给出已完成结果、具体阻塞和可恢复动作；不得声称整体全部完成。' : '所有任务均已完成。对照验收条件总结结果、验证证据、改动路径和剩余事项。'
       ].filter(Boolean).join('\n\n');
-      const integration = await runRoleTurn({ role: 'integrator', prompt: integrationPrompt, args, run, previousAssignment: run.state.modelAssignments?.integrator,
+      const integration = await runRoleTurn({ role: 'integrator', prompt: integrationPrompt, args, run, userPinnedModel: Boolean(args.providerId || args.model), previousAssignment: run.state.modelAssignments?.integrator,
         tools: [], onProgress: () => {}, messageId: 'integrator',
         onAssignment: async assignment => { run.state.modelAssignments = { ...(run.state.modelAssignments || {}), integrator: assignment }; await persistState(run, args); } });
       run.state.modelAssignments = { ...(run.state.modelAssignments || {}), integrator: publicAssignment(integration.config) };
@@ -1566,15 +1685,23 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
       if (run.state) {
         if (!cancelled && run.state.tasks?.every(task => task.status === 'completed')) run.state.finalizationPending = true;
         run.state.status = cancelled ? 'paused' : 'blocked';
-        if (cancelled && run.budgetExpired) run.state.pauseReason = 'execution_budget';
-        run.state.error = safeString(error.message || error, 1200);
-        run.state.errorCode = error.code || 'WORKFLOW_FAILED';
-        if (error.planError) run.state.planError = error.planError;
+        if (cancelled && run.budgetExpired) {
+          run.state.pauseReason = 'execution_budget';
+          delete run.state.error;
+          delete run.state.errorCode;
+          delete run.state.planError;
+        } else {
+          run.state.error = safeString(error.message || error, 1200);
+          run.state.errorCode = error.code || 'WORKFLOW_FAILED';
+          if (error.planError) run.state.planError = error.planError;
+        }
         run.state.updatedAt = new Date().toISOString();
         await persistState(run, args);
       }
       if (cancelled && run.state) {
-        const content = '团队工作流已暂停。再次发送“继续”可从保存的检查点恢复。';
+        const content = run.budgetExpired
+          ? (run.state.checkpoint?.persisted ? '本段已保存当前进度。' : '本段结束，检查点保存失败。')
+          : '团队工作流已停止。';
         yield { type: 'assistant.message', content };
         yield { type: 'completed', content, workflowState: run.state };
         return { workflowState: run.state };
@@ -1606,6 +1733,15 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
       ? args.participants.filter(role => ROLE_NAMES.has(role))
       : ['coordinator', 'researcher', 'implementer', 'reviewer'];
     const participants = [...new Set(['coordinator', ...requestedParticipants])];
+    const persistedRelayState = args.relayCheckpoint === true && args.workspacePath
+      ? await loadCheckpoint(hostCall, args.workspacePath, `chat:${sessionId}`)
+      : null;
+    const restoredChatState = args.relayCheckpoint === true
+      ? persistedRelayState?.chatState || null
+      : args.chatState || null;
+    if (args.relayCheckpoint === true && !restoredChatState) {
+      throw new WorkflowError('群聊接力检查点缺失，无法安全恢复', 'CHECKPOINT_MISSING');
+    }
     const run = {
       key: `chat:${sessionId}:${turnId}`,
       sessionKey: `chat:${sessionId}`,
@@ -1618,7 +1754,7 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
       cancelPromise: null,
       signalCancel: null,
       pendingApprovals: new Map(),
-      chatBus: new TeamChatBus(args.chatState?.messages || []),
+      chatBus: new TeamChatBus(restoredChatState?.messages || []),
       chatConfig: resolveTeamChatConfig({ chatMaxRounds: args.maxRounds }, null),
       state: {
         schemaVersion: VERSION,
@@ -1626,12 +1762,29 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
         status: 'running',
         goal: topic,
         modelAssignments: {},
+        sessionId,
+        turnId,
+        chatState: restoredChatState && typeof restoredChatState === 'object' ? restoredChatState : {
+          topic, coordinator: 'coordinator', participants, round: 0, proposalVersion: 0, lastProposer: null,
+          totalTokens: 0, status: 'RUNNING', stopReason: '', messages: [], speakerQueue: ['coordinator'],
+          agreedAgents: [], finalResult: '', pendingNotice: ''
+        },
         updatedAt: new Date().toISOString()
       },
       emit: event => emitWorkflowEvent(turnId, event),
-      toolSessionId: `plugin:qwq416.teamwork:chat:${safeString(sessionId, 100)}`
+      toolSessionId: `plugin:qwq416.teamwork:chat:${safeString(sessionId, 100)}`,
+      budgetExpired: false,
+      budgetTimer: null
     };
     run.cancelPromise = new Promise(resolve => { run.signalCancel = () => resolve(run.cancelToken); });
+    const requestedBudget = Number(args.executionBudgetMs) || DEFAULT_EXECUTION_BUDGET_MS;
+    if (requestedBudget > 0) run.budgetTimer = setTimeout(() => {
+      run.budgetExpired = true;
+      run.cancelled = true;
+      run.signalCancel?.();
+    }, Math.min(MAX_EXECUTION_BUDGET_MS, Math.max(1000, Math.floor(requestedBudget))));
+    activeRuns.set(run.key, run);
+    activeSessions.set(run.sessionKey, run);
     const events = [];
     try {
       const requestedProviderId = safeString(args.providerId, 200).trim();
@@ -1643,19 +1796,19 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
       const chatConfig = resolveTeamChatConfig({ chatMaxRounds: args.maxRounds }, run.modelPool);
       run.chatConfig = chatConfig;
       const maxRounds = chatConfig.chatMaxRounds;
-      const maxTotalTokens = Math.max(2000, Math.floor(Number(args.maxTotalTokens) || DEFAULT_MAX_TOTAL_TOKENS));
-
+      const maxTotalTokens = Number(args.maxTotalTokens) > 0 ? Math.floor(Number(args.maxTotalTokens)) : undefined;
       const orchestrator = new GroupChatOrchestrator({
         participants,
         coordinator: 'coordinator',
         bus: run.chatBus,
-        limits: { maxRounds, maxTotalTokens },
+        limits: { maxRounds, ...(maxTotalTokens ? {maxTotalTokens} : {}), estimateBudget: Number(args.maxTotalTokens) > 0 },
         invokeAgent: async ({ agentId, prompt, round }) => {
           const routed = await runRoleTurn({
             role: agentId,
             prompt,
             args: normalizedArgs,
             run,
+            userPinnedModel: Boolean(args.providerId || args.model),
             previousAssignment: run.state.modelAssignments?.[agentId],
             modelOptions: requestedModelOptions,
             tools: [],
@@ -1685,18 +1838,38 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
           run.state.status = chatState.status;
           run.state.updatedAt = new Date().toISOString();
           if (args.workspacePath) {
-            await saveCheckpoint(hostCall, args.workspacePath, `chat:${sessionId}`, run.state).catch(() => {});
+            run.state.checkpoint = await saveCheckpoint(hostCall, args.workspacePath, `chat:${sessionId}`, run.state).catch(() => null);
           }
         }
       });
 
       const chatState = await orchestrator.run(topic, {
-        restoredState: args.chatState || null,
+        restoredState: restoredChatState,
         shouldAbort: () => run.cancelled
       });
+      if (run.budgetExpired && chatState.status === 'PAUSED') {
+        const progress = `${chatState.messages.length}:${chatState.round}`;
+        const stalls = args.relayProgress === progress ? (Number(args.relayStalls) || 0) + 1 : 0;
+        if ((args.workspacePath && !run.state.checkpoint?.persisted) || stalls >= 2) {
+          const content = stalls >= 2 ? '群聊连续两段没有进展，已停止接力。' : '群聊检查点写入失败，已停止接力。';
+          return {ok:false,workflowId:'qwq416.teamwork:team-chat',execution:'in-process',subagents:0,status:'blocked',content,
+            error:content,code:stalls>=2?'RELAY_STALLED':'CHECKPOINT_FAILED',chatState};
+        }
+        return {ok: true, workflowId:'qwq416.teamwork:team-chat', execution:'in-process', subagents:0,
+          status:'running', chatState:chatRelayCheckpointed(run, args) ? compactChatRelayState(chatState) : chatState,
+          checkpoint: run.state.checkpoint || null,
+          totalTokens:chatState.totalTokens,
+          content:'群聊已保存发言队列，主智能体请立即用 nextCall 接力。',
+          nextCall:{topic, participants, maxRounds, maxTotalTokens:args.maxTotalTokens, workspacePath:args.workspacePath,
+            sessionId, ...(chatRelayCheckpointed(run, args) ? {relayCheckpoint:true} : {chatState}), relayChat:true, relayProgress:progress, relayStalls:stalls,
+            ...(args.providerId?{providerId:args.providerId}:{}), ...(args.model?{model:args.model}:{}),
+            ...(args.reasoningEffort?{reasoningEffort:args.reasoningEffort}:{}),
+            executionBudgetMs:Number.isFinite(Number(args.executionBudgetMs))
+              ? Math.min(110000, Math.max(1000, Math.floor(Number(args.executionBudgetMs)))) : 105000}};
+      }
       return {
         ok: true,
-        workflowId: 'local.teamwork:team-chat',
+        workflowId: 'qwq416.teamwork:team-chat',
         execution: 'in-process',
         subagents: 0,
         status: chatState.status,
@@ -1713,7 +1886,34 @@ function createWorkflowHandlers({ hostCall, emitWorkflowEvent, agentDir = PACKAG
         modelAssignments: run.state.modelAssignments,
         events: events.slice(-50)
       };
+    } catch (error) {
+      if (!run.budgetExpired) throw error;
+      run.state.chatState.status = 'PAUSED';
+      run.state.chatState.stopReason = '执行分片结束；讨论已保存';
+      run.state.checkpoint = args.workspacePath
+        ? await saveCheckpoint(hostCall, args.workspacePath, `chat:${sessionId}`, run.state).catch(() => null)
+        : {persisted:true,storage:'in-memory'};
+      if (args.workspacePath && !run.state.checkpoint?.persisted) return {
+        ok:false,workflowId:'qwq416.teamwork:team-chat',execution:'in-process',subagents:0,status:'blocked',
+        code:'CHECKPOINT_FAILED',error:'群聊检查点写入失败，已停止接力。',chatState:run.state.chatState
+      };
+      const progress = `${run.state.chatState.messages.length}:${run.state.chatState.round}`;
+      const stalls = args.relayProgress === progress ? (Number(args.relayStalls) || 0) + 1 : 0;
+      if (stalls >= 2) return {ok:false,workflowId:'qwq416.teamwork:team-chat',execution:'in-process',subagents:0,
+        status:'blocked',code:'RELAY_STALLED',error:'群聊连续两段没有进展，已停止接力。',chatState:run.state.chatState};
+      const checkpointed = chatRelayCheckpointed(run, args);
+      return {ok:true,workflowId:'qwq416.teamwork:team-chat',execution:'in-process',subagents:0,status:'running',
+        chatState:checkpointed ? compactChatRelayState(run.state.chatState) : run.state.chatState,
+        checkpoint: run.state.checkpoint || null,
+        content:'群聊已保存当前状态，主智能体请立即用 nextCall 接力。',
+        nextCall:{topic,participants,maxRounds:args.maxRounds,maxTotalTokens:args.maxTotalTokens,workspacePath:args.workspacePath,
+          sessionId,...(checkpointed ? {relayCheckpoint:true} : {chatState:run.state.chatState}),relayChat:true,relayProgress:progress,relayStalls:stalls,
+          executionBudgetMs:Number.isFinite(Number(args.executionBudgetMs))
+              ? Math.min(110000, Math.max(1000, Math.floor(Number(args.executionBudgetMs)))) : 105000}};
     } finally {
+      clearTimeout(run.budgetTimer);
+      activeRuns.delete(run.key);
+      if (activeSessions.get(run.sessionKey) === run) activeSessions.delete(run.sessionKey);
       for (const streamId of run.streams) await hostCall('host.model.cancel', { streamId }).catch(() => ({}));
       for (const handleId of run.handles) await hostCall('host.model.close', { handleId }).catch(() => ({}));
     }

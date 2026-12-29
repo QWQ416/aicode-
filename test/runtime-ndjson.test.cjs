@@ -128,6 +128,7 @@ async function main() {
   try {
     const chat = await invoke('tools.teamChat', {topic: '如何给本地配置文件加原子写入锁', participants: ['coordinator', 'researcher', 'reviewer'], maxRounds: 4});
     assert.equal(chat.ok, true, JSON.stringify(chat));
+    assert.equal(chat.workflowId, require('../plugin.json').id + ':team-chat');
     assert.equal(chat.maxRounds, 4);
     assert.equal(chat.rounds, 4);
     assert.equal(chat.status, 'FORCED_STOP');

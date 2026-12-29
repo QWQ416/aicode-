@@ -33,6 +33,7 @@ assert.equal(pinned.model, 'pool-model');
 assert.throws(() => chooseModel('coordinator', pinnedPool, pinnedCatalog, null, Date.now(), {providerId: 'other-provider', model: 'pool-model', pinModel: true}), {code: 'MODEL_SELECTION_UNAVAILABLE'});
 const previous = chooseModel('implementer', pool, catalog);
 assert.equal(chooseModel('implementer', pool, catalog, {...previous, failedModels:['p1:strong']}).model, 'fast');
+assert.equal(chooseModel('implementer', pool, catalog, previous, Date.now(), {excludeModels:['p1:strong']}).model, 'fast');
 const dirty = normalizePool({
   modelPool: [null, 42, {providerId: ' p1 ', model: ' strong ', priority: 'bad', roles: ['implementer', 'unknown']},
     {providerId: 'p1', model: 'strong', enabled: false, roles: ['validator'], failures: '2'}],
@@ -44,6 +45,9 @@ assert.deepEqual(dirty.modelPool[0].roles.sort(), ['implementer', 'validator'].s
 assert.equal(dirty.maxModelSwitches, 2);
 assert.deepEqual(dirty.assignments.implementer.failedModels, ['p1:old']);
 assert.equal(candidatesForRole('implementer', normalizePool({modelPool: [{providerId: 'p1', model: 'unknown'}]}), catalog).length, 0);
+assert.equal(normalizePool({chatMaxRounds: 0}).chatMaxRounds, 0);
+assert.equal(normalizePool({chatMaxRounds: 10000}).chatMaxRounds, 10000);
+assert.equal(normalizePool({chatMaxRounds: 10001}).chatMaxRounds, 10000);
 
 async function testPersistentHealth() {
   assert.equal(CONFIG_PATH, 'data://model-pool.json');

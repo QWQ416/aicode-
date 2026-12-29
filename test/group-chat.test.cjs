@@ -4,6 +4,8 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const {
   DEFAULT_MAX_ROUNDS,
+  MAX_MAX_ROUNDS,
+  clampMaxRounds,
   TeamChatBus,
   CircuitBreaker,
   GroupChatOrchestrator,
@@ -26,6 +28,11 @@ async function testMessageParserAndBus() {
   assert.equal(parsed.needsReply, true);
   assert.equal(parsed.protocolFallback, false);
 
+  const longContent = '长消息内容'.repeat(1200);
+  const longParsed = parseAgentChatMessage(JSON.stringify({to: ['ALL'], intent: 'REVISE', content: longContent, needsReply: true}), 'integrator');
+  assert.equal(longParsed.protocolFallback, false);
+  assert.equal(longParsed.content.length, longContent.length);
+
   const agreed = parseAgentChatMessage('{"to":["ALL"],"intent":"AGREE","content":"认可 v2","needsReply":true}', 'validator');
   assert.equal(agreed.intent, 'AGREE');
   assert.equal(agreed.needsReply, false);
@@ -35,10 +42,33 @@ async function testMessageParserAndBus() {
   bus.post({ from: 'implementer', to: ['reviewer'], intent: 'QUESTION', content: '是否需要文件锁？', taskId: 'impl-1' });
   assert.equal(bus.getMessagesForRole('reviewer').length, 2);
   assert.equal(bus.getMessagesForRole('validator').length, 1);
+  assert.match(bus.formatTranscript(), /coordinator -> ALL \\| PROPOSE/);
+
+  const legacyMessage = {id: 'legacy-1', from: ['reviewer'], intent: 'AGREE', content: '恢复消息', round: 2};
+  const restoredBus = new TeamChatBus([legacyMessage]);
+  assert.deepEqual(restoredBus.toJSON()[0].to, ['ALL']);
+  assert.match(restoredBus.formatTranscript([legacyMessage]), /reviewer -> ALL/);
+  const restoredChat = new GroupChatOrchestrator({
+    participants: ['coordinator', 'reviewer'],
+    bus: restoredBus,
+    invokeAgent: async () => ({text: '{}', tokens: 1})
+  });
+  const restoredState = restoredChat.createInitialState('恢复消息测试', {
+    round: 2,
+    messages: [legacyMessage],
+    speakerQueue: ['coordinator']
+  });
+  assert.deepEqual(restoredState.messages[0].to, ['ALL']);
+  assert.doesNotThrow(() => restoredChat.buildAgentPrompt(restoredState, 'coordinator'));
   assert.match(bus.formatTranscript(), /coordinator -> ALL \| PROPOSE/);
 }
 
 async function testGroupChatConsensusAndCircuitBreakers() {
+  assert.equal(clampMaxRounds(0), 0);
+  assert.equal(clampMaxRounds(1), 2);
+  assert.equal(clampMaxRounds(10000), 10000);
+  assert.equal(clampMaxRounds(10001), MAX_MAX_ROUNDS);
+  assert.equal(clampMaxRounds(undefined), DEFAULT_MAX_ROUNDS);
   let step = 0;
   const script = [
     { to: ['implementer'], intent: 'PROPOSE', content: 'v1 方案：分片缓存', needsReply: true },
@@ -91,6 +121,29 @@ async function testGroupChatConsensusAndCircuitBreakers() {
   assert.equal(stopped.messages.length, 3);
   assert.equal(loopCount, 3);
   assert.equal(stopped.finalResult, '硬熔断总结');
+
+  let uncappedCalls = 0;
+  const uncapped = new GroupChatOrchestrator({
+    participants: ['coordinator', 'researcher'],
+    limits: { maxRounds: 0 },
+    invokeAgent: async ({agentId, round}) => {
+      uncappedCalls += 1;
+      if (round === 31) {
+        return {text: JSON.stringify({to: ['ALL'], intent: 'FINALIZE', content: '无轮数上限测试完成', needsReply: false}), tokens: 5};
+      }
+      if (round === 30) {
+        return {text: JSON.stringify({to: ['ALL'], intent: 'AGREE', content: '第30轮审核同意', needsReply: false}), tokens: 5};
+      }
+      if (round % 2 === 1) {
+        return {text: JSON.stringify({to: ['researcher'], intent: 'PROPOSE', content: `方案-${round}`, needsReply: true}), tokens: 5};
+      }
+      return {text: JSON.stringify({to: ['coordinator'], intent: 'AGREE', content: `同意方案-${round - 1}`, needsReply: false}), tokens: 5};
+    }
+  });
+  const uncappedResult = await uncapped.run('超过24轮的群聊');
+  assert.equal(uncappedResult.round, 31);
+  assert.equal(uncappedResult.status, 'CONSENSUS');
+  assert.equal(uncappedCalls, 31);
 }
 
 async function testFairnessAndStrictBudgets() {
@@ -134,6 +187,32 @@ async function testFairnessAndStrictBudgets() {
   assert.equal(minRounds.messages.length, 2);
   assert.equal(calls.length, 2);
   calls.length = 0;
+  const uncappedMessages = [];
+  const uncappedChat = new GroupChatOrchestrator({
+    participants: ['coordinator', 'researcher'],
+    limits: {maxRounds: 0},
+    invokeAgent: async ({agentId, round}) => {
+      const message = round === 31
+        ? {to: ['ALL'], intent: 'FINALIZE', content: '无轮数上限测试完成', needsReply: false}
+        : round === 30
+          ? {to: ['ALL'], intent: 'AGREE', content: '第30轮已同意当前版本', needsReply: false}
+          : round % 2 === 1
+            ? {to: ['researcher'], intent: 'PROPOSE', content: `方案-${round}`, needsReply: true}
+            : {to: ['coordinator'], intent: 'AGREE', content: `同意方案-${round - 1}`, needsReply: false};
+      return {text: JSON.stringify(message), tokens: 1};
+    },
+    onMessage: async message => uncappedMessages.push(message)
+  });
+  const uncappedResult = await uncappedChat.run('允许超过24轮');
+  assert.equal(uncappedResult.round, 31);
+  assert.equal(uncappedResult.status, 'CONSENSUS');
+  assert.equal(uncappedResult.finalResult, '无轮数上限测试完成');
+  assert.equal(uncappedMessages.length, 31);
+  assert.equal(uncappedResult.stopReason, '协调者已确认团队共识并输出会议决议');
+  assert.equal(uncappedChat.breaker.maxRounds, 0);
+  assert.equal(uncappedChat.breaker.unlimitedRounds, true);
+  assert.equal(uncappedChat.breaker.maxAgentTurns, Infinity);
+  calls.length = 0;
   const exhausted = await makeChat({maxTotalTokens: 1000}).run('恢复Token耗尽', {restoredState: {...partial, totalTokens: 1000}});
   assert.equal(exhausted.status, 'FORCED_STOP');
   assert.equal(calls.length, 0);
@@ -148,6 +227,39 @@ async function testFairnessAndStrictBudgets() {
   assert.equal(calls.length, 1);
   assert.equal(tokenStopped.round, 1);
   assert.equal(tokenStopped.status, 'FORCED_STOP');
+  const replay = await new GroupChatOrchestrator({
+    participants: ['coordinator', 'reviewer'], limits: {maxRounds: 2, maxTotalTokens: 2000},
+    invokeAgent: async ({round}) => ({text: JSON.stringify({intent: 'PROPOSE', content: '保存', to: ['ALL']}), tokens: [1158, 1078][round - 1]})
+  }).run('保存按钮');
+  assert.equal(replay.round, 1);
+  assert.equal(replay.totalTokens, 1158);
+  assert.match(replay.stopReason, /842 Token/);
+  assert.match(replay.finalResult, /^讨论未完成，尚未发言：reviewer。\n.*保存/);
+  const quality = await new GroupChatOrchestrator({
+    participants: ['coordinator', 'reviewer'], limits: {maxRounds: 2},
+    invokeAgent: async ({round}) => ({text: JSON.stringify({intent: round === 1 ? 'PROPOSE' : 'CRITIQUE', content: '检查', to: ['ALL']}), tokens: round === 1 ? 26000 : 500})
+  }).run('默认预算下的交叉审查');
+  assert.deepEqual(quality.messages.map(m => m.from), ['coordinator','reviewer']);
+  assert.equal(quality.totalTokens, 26500);
+  assert.equal(new GroupChatOrchestrator({participants:['coordinator','reviewer'],invokeAgent:async()=>({text:'',tokens:0})}).breaker.maxTotalTokens, Infinity);
+  const checkpoint = {};
+  let firstCall = true;
+  let abortChat = false;
+  const interrupted = await new GroupChatOrchestrator({participants:['coordinator','reviewer'],limits:{maxRounds:4},
+    onCheckpoint: async state => {checkpoint.state=state},
+    invokeAgent: async () => {
+      if (firstCall) { firstCall=false; return {text:JSON.stringify({intent:'PROPOSE',content:'首轮提案',to:['ALL']}),tokens:50}; }
+      abortChat = true;
+      throw Object.assign(new Error('fixture timeout'),{code:'MODEL_TIMEOUT'});
+    }
+  }).run('断点讨论', {shouldAbort: () => abortChat});
+  assert.equal(interrupted.status,'PAUSED');
+  const resumedSpeakers=[];
+  const resumedChat=await new GroupChatOrchestrator({participants:['coordinator','reviewer'],limits:{maxRounds:4},
+    invokeAgent:async({agentId})=>{resumedSpeakers.push(agentId);return {text:JSON.stringify({intent:agentId==='reviewer'?'AGREE':'FINALIZE',content:agentId==='reviewer'?'已独立审查':'已总结共识',to:['ALL']}),tokens:20}}
+  }).run('断点讨论',{restoredState:checkpoint.state});
+  assert.equal(resumedSpeakers[0],'reviewer');
+  assert.equal(resumedChat.status,'CONSENSUS');
   let prematureCalls = 0;
   const premature = new GroupChatOrchestrator({
     participants: ['coordinator', 'researcher'], limits: {maxRounds: 4},
@@ -172,11 +284,13 @@ async function testDefaultConfigAndManualToggle() {
   assert.equal(disabledPool.preChatEnabled, false);
   assert.equal(disabledPool.teamChatEnabled, false);
   assert.equal(disabledPool.chatMaxRounds, 12);
+  assert.equal(normalizePool({chatMaxRounds: 0}).chatMaxRounds, 0);
 
   assert.equal(resolveTeamChatConfig({}, pool).preChatEnabled, true);
   assert.equal(resolveTeamChatConfig({ preChat: false }, pool).preChatEnabled, false);
   assert.equal(resolveTeamChatConfig({ preChat: true, chatMaxRounds: 6 }, disabledPool).preChatEnabled, true);
   assert.equal(resolveTeamChatConfig({ preChat: true, chatMaxRounds: 6 }, disabledPool).chatMaxRounds, 6);
+  assert.equal(resolveTeamChatConfig({chatMaxRounds: 0}, disabledPool).chatMaxRounds, 0);
 }
 
 async function testInProcessPeerAskAndPreChatToggle() {
@@ -185,9 +299,11 @@ async function testInProcessPeerAskAndPreChatToggle() {
   let streamId = 0;
   const handles = new Map();
   const streams = new Map();
+  const checkpointFiles = new Map();
   let implAsked = false;
   let discussionTurns = 0;
   let failingModel = '';
+  let pauseNextChat = false;
   const modelSelections = [];
 
   async function hostCall(method, params = {}) {
@@ -213,6 +329,10 @@ async function testInProcessPeerAskAndPreChatToggle() {
     }
     if (method === 'host.model.start') {
       const h = handles.get(params.handleId);
+      if (pauseNextChat && h.isGroupChat && discussionTurns >= 1) {
+        pauseNextChat = false;
+        return new Promise(() => {});
+      }
       const id = `s-${++streamId}`;
       let final;
       if (h.isGroupChat) {
@@ -256,8 +376,9 @@ async function testInProcessPeerAskAndPreChatToggle() {
       hostToolExecutions.push(params.name);
       return { status: 'success', data: { ok: true } };
     }
-    if (method === 'host.fs.read') return null;
-    if (method === 'host.fs.mkdir' || method === 'host.fs.write') return { ok: true };
+    if (method === 'host.fs.read') return checkpointFiles.has(params.path) ? {content: checkpointFiles.get(params.path)} : null;
+    if (method === 'host.fs.mkdir') return {ok:true};
+    if (method === 'host.fs.write') { checkpointFiles.set(params.path,params.content); return {ok:true}; }
     throw new Error(`unexpected hostCall: ${method}`);
   }
 
@@ -300,6 +421,26 @@ async function testInProcessPeerAskAndPreChatToggle() {
   assert.equal(chatRes.status, 'CONSENSUS');
   assert.equal(chatRes.execution, 'in-process');
   assert.equal(chatRes.subagents, 0);
+
+  discussionTurns = 0;
+  pauseNextChat = true;
+  const sliceChat = await handlers['team.chat']({topic:'分段群聊接力',participants:['coordinator','reviewer'],maxRounds:4,
+    sessionId:'chat-relay',workspacePath:path.join(__dirname,'fixture'),executionBudgetMs:1000});
+  assert.equal(sliceChat.status,'running',JSON.stringify(sliceChat));
+  assert.equal(sliceChat.chatState.status,'PAUSED');
+  assert.equal(sliceChat.chatState.messageCount,1);
+  assert.equal(sliceChat.chatState.messages,undefined);
+  assert.equal(sliceChat.nextCall.relayCheckpoint,true);
+  assert.equal('chatState' in sliceChat.nextCall,false);
+  assert.ok(sliceChat.checkpoint?.persisted);
+  assert.ok(sliceChat.checkpoint.path.endsWith('.json'));
+  assert.ok(Buffer.byteLength(JSON.stringify(sliceChat)) < 4000);
+  assert.equal(sliceChat.nextCall.executionBudgetMs,1000);
+  const doneChat = await handlers['team.chat']({...sliceChat.nextCall,executionBudgetMs:1000});
+  assert.equal(doneChat.status,'CONSENSUS',JSON.stringify(doneChat));
+  assert.equal(doneChat.execution,'in-process');
+  assert.equal(doneChat.chatState.messages[0].content,'v1：请先确认文件接口');
+  console.log('PASS team-chat timeout checkpoint and automatic continuation');
 
   const poolModule = require('../src/model-pool.cjs');
   const requestedPool = poolModule.normalizePool({ modelPool: [
